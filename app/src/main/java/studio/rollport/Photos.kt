@@ -1,0 +1,232 @@
+package studio.rollport
+
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.util.LruCache
+import androidx.exifinterface.media.ExifInterface
+import java.io.File
+import java.io.FileOutputStream
+
+/** Only an explicitly viewed JPEG is staged, and it can be reused when the user saves it. */
+internal class Photos(private val directory: File) {
+    private var cache: Pair<Photo, File>? = null
+    private val angles = mutableMapOf<Photo, Int>()
+    // Two decoded Z 30 previews can already exceed the viewer's bitmap budget on
+    // lower-memory phones. Keep a few compressed renders for back-swipes in this session.
+    private val staPreviews = object : LruCache<Shot, StaPairPreview>(4 * 1024 * 1024) {
+        override fun sizeOf(key: Shot, value: StaPairPreview) = value.bytes.size
+    }
+
+    fun clear() {
+        angles.clear()
+        staPreviews.evictAll()
+        clearPreview()
+    }
+
+    private fun clearPreview() {
+        cache?.second?.delete()
+        cache = null
+    }
+
+    fun isCached(photo: Photo) = cache?.first == photo && cache?.second?.length() == photo.size
+
+    private fun companionAngle(camera: Camera, shot: Shot) = shot.companionRaw?.let { raw ->
+        angles[raw]?.takeIf { it in 1..8 } ?: camera.readOrientation(raw)
+    }
+
+    /** Called under the session's I/O lock. One lookup covers all preview sizes. */
+    fun originalOrientation(camera: Camera, shot: Shot): Int? {
+        return angles.getOrPut(shot.cover) {
+            camera.readOrientation(shot.cover) ?: companionAngle(camera, shot) ?: 0
+        }.takeIf { it in 1..8 }
+    }
+
+    fun writeOriginal(camera: Camera, photo: Photo, output: FileOutputStream, progress: (Long) -> Unit) {
+        val cached = cache?.takeIf { it.first == photo && it.second.length() == photo.size }?.second
+        if (cached == null) {
+            camera.copy(photo, output, progress)
+            return
+        }
+        cached.inputStream().use { input ->
+            val buffer = ByteArray(256 * 1024)
+            var offset = 0L
+            while (offset < photo.size) {
+                val n = input.read(buffer)
+                requireTransfer(n > 0, "预览缓存不完整")
+                output.write(buffer, 0, n)
+                offset += n
+                progress(offset)
+            }
+        }
+    }
+
+    private fun original(camera: Camera, photo: Photo, progress: (Long) -> Unit = {}): File {
+        if (!isCached(photo)) {
+            clearPreview()
+            val tmp = File.createTempFile("view", ".jpg", directory)
+            try {
+                tmp.outputStream().use { camera.copy(photo, it, progress) }
+                requireTransfer(tmp.length() == photo.size, "未能完整读取原图")
+                cache = photo to tmp
+            } finally {
+                if (cache == null) tmp.delete()
+            }
+        }
+        return requireNotNull(cache).second
+    }
+
+    private fun header(camera: Camera, file: Photo, size: Int): ByteArray? =
+        camera.part(file.id.toInt(), 0, minOf(file.size, size.toLong()).toInt())
+
+    private fun exif(bytes: ByteArray?) =
+        bytes?.let { runCatching { ExifInterface(it.inputStream()) }.getOrNull() }
+
+    private fun readInfo(camera: Camera, shot: Shot, main: ExifInterface?, reduced: Boolean): Pair<CaptureInfo, Int> {
+        var info = captureInfo(main)
+        // A Nikon large thumbnail is often a bare JPEG. Read the metadata, not the entire file.
+        if (reduced && !info.complete) {
+            val bytes = header(camera, shot.cover, if (shot.cover.raw) 64 * 1024 else 160 * 1024)
+            bytes?.let(::sourceOrientation)?.let { angles[shot.cover] = it }
+            if (bytes != null && shot.cover.raw) info = nefInfo(bytes).withFallback(info)
+            val source = if (shot.cover.raw) null else exif(bytes)
+            if (source != null) {
+                info = captureInfo(source).withFallback(info)
+            }
+        }
+        val negative = shot.companionRaw
+        if (negative != null && (!info.complete || info.lens.isBlank())) {
+            val prefix = header(camera, negative, 64 * 1024)
+            if (prefix != null) {
+                sourceOrientation(prefix)?.let { angles[negative] = it }
+                val rawInfo = nefInfo(prefix)
+                info = info.withFallback(rawInfo)
+                if (!info.complete && negative.size > prefix.size) {
+                    val tail = camera.part(negative.id.toInt(), prefix.size.toLong(),
+                        minOf(320L * 1024, negative.size - prefix.size).toInt())
+                    if (tail != null) info = info.withFallback(captureInfo(exif(prefix + tail)))
+                }
+            }
+        }
+        val orientation = main?.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)?.takeIf { it in 1..8 }
+            ?: 0
+        if (!reduced && orientation != 0) angles[shot.cover] = orientation
+        return info to orientation
+    }
+
+    fun preview(camera: Camera, shot: Shot, checkActive: () -> Unit): Preview {
+        val photo = shot.cover
+        val handle = photo.id.toInt()
+        if (photo.raw) {
+            val prefix = header(camera, photo, 384 * 1024)
+            val jpeg = prefix?.let { nefPreview(it, photo.size) }
+            if (jpeg != null) {
+                val bytes = jpeg.readJpeg(prefix) { start, length -> camera.part(handle, start, length) }
+                val bitmap = bytes?.let { decode(it, 1800) }
+                if (bitmap != null) {
+                    val raw = nefInfo(prefix)
+                    val info = if (raw.complete) raw else raw.withFallback(captureInfo(exif(prefix)))
+                    val angle = previewOrientation(bitmap.width, bitmap.height, null, jpeg.orientation)
+                    return Preview(rotate(bitmap, angle), info, true)
+                }
+            }
+        }
+        fun result(image: Bitmap?, main: ExifInterface?, reduced: Boolean): Preview {
+            val (info, tagged) = readInfo(camera, shot, main, reduced)
+            val bitmap = image ?: return Preview(null, info, reduced)
+            val angle = when {
+                !reduced -> tagged.takeIf { it != 0 } ?: companionAngle(camera, shot) ?: 1
+                else -> {
+                    val original = if (tagged <= 1 && bitmap.width >= bitmap.height)
+                        originalOrientation(camera, shot) else null
+                    previewOrientation(bitmap.width, bitmap.height, tagged, original)
+                }
+            }
+            return Preview(rotate(bitmap, angle), info, reduced)
+        }
+        val large = try { camera.largeThumbnail(handle) } catch (_: CameraResponse) { null }
+        if (large != null && large.isNotEmpty()) {
+            decode(large, 2048)?.let { return result(it, exif(large), true) }
+        }
+        if (photo.raw || photo.size > 96L * 1024 * 1024) return result(null, null, true)
+        val sta = (camera as? PtpIp)?.takeIf { it.usesNikonFiles }
+        val raw = shot.companionRaw
+        if (sta != null && raw != null && !isCached(photo)) {
+            checkActive()
+            val cached = staPreviews.get(shot)
+            val embedded = cached ?: try { sta.pairedPreview(shot, checkActive) } catch (_: CameraResponse) { null }
+            if (embedded != null) {
+                checkActive()
+                val bitmap = decode(embedded.bytes, 2048)
+                if (bitmap != null && maxOf(bitmap.width, bitmap.height) >= 960) {
+                    angles[raw] = embedded.orientation
+                    var info = embedded.info
+                    if (cached == null && (!info.complete || info.lens.isBlank())) {
+                        checkActive()
+                        val tags = try { header(camera, photo, 64 * 1024) } catch (_: CameraResponse) { null }
+                        info = info.withFallback(captureInfo(exif(tags)))
+                    }
+                    if (cached == null) staPreviews.put(shot, embedded.copy(info = info))
+                    val angle = previewOrientation(bitmap.width, bitmap.height, null, embedded.orientation)
+                    return Preview(rotate(bitmap, angle), info, true)
+                }
+            }
+        }
+        checkActive()
+        // Nikon partial reads have a clean cancellation boundary after each transaction.
+        val file = original(camera, photo) { if (sta != null) checkActive() }
+        val tags = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
+        val bitmap = scaled(1800) { BitmapFactory.decodeFile(file.absolutePath, it) }
+        return result(bitmap, tags, false)
+    }
+
+    /** A framed copy uses the camera JPEG, or the largest embedded render in a RAW-only shot. */
+    fun forFrame(camera: Camera, shot: Shot, progress: (Long) -> Unit): FramePixels {
+        val photo = shot.cover
+        if (photo.raw) {
+            val prefix = header(camera, photo, 384 * 1024)
+            val jpeg = prefix?.let { nefPreview(it, photo.size, forExport = true) }
+            if (jpeg != null) {
+                val bytes = jpeg.readJpeg(prefix) { start, length -> camera.part(photo.id.toInt(), start, length) }
+                if (bytes != null) return decodeFrame(jpeg.orientation) { opts ->
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                }.copy(info = nefInfo(prefix))
+            }
+            throw java.io.IOException("无法提取 NEF 内嵌图，请保存原片")
+        }
+        val file = original(camera, photo, progress)
+        val exif = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
+        val angle = exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)?.takeIf { it in 1..8 }
+            ?: companionAngle(camera, shot) ?: 1
+        val (info, _) = readInfo(camera, shot, exif, false)
+        return decodeFrame(angle) { opts -> BitmapFactory.decodeFile(file.absolutePath, opts) }.copy(info = info)
+    }
+
+    companion object {
+        fun rotate(photo: Bitmap, orientation: Int): Bitmap {
+            if (orientation !in 2..8) return photo
+            return Bitmap.createBitmap(photo, 0, 0, photo.width, photo.height, orientationMatrix(orientation), true)
+        }
+
+        fun decode(bytes: ByteArray, bound: Int = 360): Bitmap? =
+            scaled(bound) { BitmapFactory.decodeByteArray(bytes, 0, bytes.size, it) }
+
+        fun decode(file: File, bound: Int): Bitmap? =
+            scaled(bound) { BitmapFactory.decodeFile(file.absolutePath, it) }
+
+        private fun scaled(bound: Int, decode: (BitmapFactory.Options) -> Bitmap?): Bitmap? {
+            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            decode(opts)
+            val longEdge = maxOf(opts.outHeight, opts.outWidth)
+            if (longEdge <= 0 || longEdge > 65536) return null
+            opts.inJustDecodeBounds = false
+            opts.inSampleSize = sampleSize(longEdge, bound)
+            return decode(opts)
+        }
+    }
+}
+
+internal fun sampleSize(longEdge: Int, bound: Int): Int {
+    var factor = 1
+    while (longEdge / factor > bound) factor *= 2
+    return factor
+}

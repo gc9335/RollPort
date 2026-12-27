@@ -1,0 +1,5 @@
+<resources>
+    <!-- Nikon still-image interfaces. Preserve the previous explicit Z 30 match. -->
+    <usb-device vendor-id="1200" class="6" />
+    <usb-device vendor-id="1200" product-id="1106" />
+</resources>
