@@ -8,7 +8,7 @@ import studio.rollport.Preview
 import studio.rollport.Shot
 
 /**
- * 按 session + photoId 隔离的内存缓存，防止跨会话串图或列表滚动闪烁。
+ * 按 session + Photo 文件身份隔离的内存缓存，防止跨会话或同会话刷新重用 id 时串图与闪烁。
  */
 @Stable
 internal class RollMediaCache {
@@ -36,14 +36,25 @@ internal class RollMediaCache {
     @Synchronized
     fun getThumb(session: Int, shot: Shot, dense: Boolean = false): Bitmap? {
         if (activeSession != session) return null
-        return thumbs.get(shot.cover)?.takeIf { dense || !it.dense }?.bitmap
+        val key = shot.cover
+        val entry = thumbs.get(key) ?: return null
+        if (entry.bitmap.isRecycled) {
+            thumbs.remove(key)
+            return null
+        }
+        return entry.takeIf { dense || !it.dense }?.bitmap
     }
 
     @Synchronized
     fun putThumb(session: Int, shot: Shot, bitmap: Bitmap, dense: Boolean = false) {
-        if (activeSession != session) return
-        if (dense && thumbs.get(shot.cover)?.dense == false) return
-        thumbs.put(shot.cover, Thumb(bitmap, dense))
+        if (activeSession != session || bitmap.isRecycled) return
+        val key = shot.cover
+        val existing = thumbs.get(key)
+        if (existing != null && !existing.bitmap.isRecycled) {
+            if (dense && !existing.dense) return
+            if (dense == existing.dense && existing.bitmap === bitmap) return
+        }
+        thumbs.put(key, Thumb(bitmap, dense))
     }
 
     @Synchronized

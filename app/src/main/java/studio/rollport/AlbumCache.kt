@@ -13,7 +13,7 @@ import java.io.File
 
 /** Private, disposable catalogue and rendered previews. Original files never enter this database. */
 internal class AlbumCache(context: Context) : SQLiteOpenHelper(
-    context.applicationContext, File(context.cacheDir, "album.db").absolutePath, null, 4
+    context.applicationContext, File(context.cacheDir, "album.db").absolutePath, null, 5
 ) {
     private val directory = context.cacheDir
     private var totalBytes: Long? = null
@@ -31,12 +31,14 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
         addSignatures(db)
         addOrientation(db)
         addSourceAngle(db)
+        addPreviewIndex(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) addSignatures(db)
         if (oldVersion < 3) addOrientation(db)
         if (oldVersion < 4) addSourceAngle(db)
+        if (oldVersion < 5) addPreviewIndex(db)
     }
 
     private fun addOrientation(db: SQLiteDatabase) {
@@ -51,8 +53,12 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
 
     private fun addSignatures(db: SQLiteDatabase) {
         db.execSQL("ALTER TABLE thumbs ADD COLUMN signature BLOB")
-        // Covering index avoids fetching thousands of JPEG blobs just to find missing images.
-        db.execSQL("CREATE INDEX covers ON thumbs(camera,photo,signature)")
+    }
+
+    private fun addPreviewIndex(db: SQLiteDatabase) {
+        // Include pending rotations without reading a single JPEG during inventory.
+        db.execSQL("DROP INDEX IF EXISTS covers")
+        db.execSQL("CREATE INDEX covers ON thumbs(camera,photo,signature,orientation)")
     }
 
     // Unavailable cache space must never turn a successful camera read into a disconnect.
@@ -122,7 +128,8 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
     }
 
     data class Tile(
-        val bitmap: Bitmap, val compact: Boolean, val sourceAngle: Int? = null, val legacy: Boolean = false
+        val bitmap: Bitmap, val compact: Boolean, val sourceAngle: Int? = null, val legacy: Boolean = false,
+        val encodedPreview: ByteArray? = null
     )
 
     /** Some files have no embedded thumbnail. Build it from an image the user already opened. */
@@ -185,12 +192,14 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
         return Tile(image, tile.compact, sourceAngle)
     }
 
-    /** The original rows remain valid across upgrades. Only read pixel data for old cover candidates. */
-    fun inventory(camera: String): Map<String, ByteArray?> = optional(emptyMap()) {
+    /** An older build may have cached landscape pixels without checking the original's EXIF. */
+    fun inventory(camera: String, legacy: MutableSet<String>): Map<String, ByteArray?> = optional(emptyMap()) {
         val present = HashMap<String, ByteArray?>()
-        readableDatabase.rawQuery("SELECT photo,signature FROM thumbs WHERE camera=?", arrayOf(camera)).use { rows ->
+        readableDatabase.rawQuery("SELECT photo,signature,orientation FROM thumbs WHERE camera=?", arrayOf(camera)).use { rows ->
             while (rows.moveToNext()) {
-                present[rows.getString(0)] = if (rows.isNull(1)) null else rows.getBlob(1)
+                val key = rows.getString(0)
+                if (rows.getInt(2) == 0) legacy.add(key)
+                else present[key] = if (rows.isNull(1)) null else rows.getBlob(1)
             }
         }
         present
@@ -214,12 +223,17 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
 
     fun signature(camera: String, photo: Photo): ByteArray? = optional(null) {
         val args = arrayOf(camera, photo.cacheKey())
-        val image = readableDatabase.rawQuery(
-            "SELECT signature,jpeg FROM thumbs WHERE camera=? AND photo=?", args
-        ).use { rows ->
+        // Do not read a large blob into the cursor window when only checking for
+        // a cache hit. Old rows without a fingerprint can still backfill it.
+        readableDatabase.rawQuery("SELECT signature FROM thumbs WHERE camera=? AND photo=?", args).use { rows ->
             if (!rows.moveToFirst()) return@optional null
             if (!rows.isNull(0)) return@optional rows.getBlob(0)
-            Photos.decode(rows.getBlob(1), 64)
+        }
+        val image = readableDatabase.rawQuery(
+            "SELECT jpeg FROM thumbs WHERE camera=? AND photo=? AND signature IS NULL", args
+        ).use { rows ->
+            if (!rows.moveToFirst()) return@optional null
+            Photos.decode(rows.getBlob(0), 64)
         } ?: return@optional null
         val sample = fingerprint(image)
         image.recycle()
@@ -231,10 +245,13 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
     fun remember(camera: String, photo: Photo, tile: Tile, background: Boolean = false): ByteArray? {
         val bitmap = tile.bitmap
         val dense = tile.compact
-        val buffer = ByteArrayOutputStream(32 * 1024)
-        if (!bitmap.compress(Bitmap.CompressFormat.JPEG, if (dense) 82 else 89, buffer) ||
-            buffer.size() > MAX_PREVIEW) return null
-        val jpeg = buffer.toByteArray()
+        // Only upright camera JPEGs may skip encoding. All new rows can be displayed as-is.
+        val jpeg = tile.encodedPreview ?: run {
+            val buffer = ByteArrayOutputStream(32 * 1024)
+            if (!bitmap.compress(Bitmap.CompressFormat.JPEG, if (dense) 82 else 89, buffer) ||
+                buffer.size() > MAX_PREVIEW) return null
+            buffer.toByteArray()
+        }
         val sample = fingerprint(bitmap)
         return optional(null) {
             synchronized(this) {
@@ -270,8 +287,8 @@ internal class AlbumCache(context: Context) : SQLiteOpenHelper(
                         }
                     }
                     execSQL("""INSERT OR REPLACE INTO thumbs (camera,photo,detail,touched,jpeg,signature,orientation,source_angle)
-                        VALUES (?,?,?,?,?,?,1,?)""",
-                        arrayOf(camera, key, if (dense) 0 else 1, System.currentTimeMillis(), jpeg, sample, tile.sourceAngle))
+                        VALUES (?,?,?,?,?,?,?,?)""",
+                        arrayOf(camera, key, if (dense) 0 else 1, System.currentTimeMillis(), jpeg, sample, 1, tile.sourceAngle))
                 }
                 totalBytes = nextSize
                 sample

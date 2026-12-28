@@ -12,6 +12,16 @@ class PreviewPlanTest {
 
     private fun tile(level: Int) = ByteArray(192) { level.toByte() }
 
+    @Test fun onlySmallCompleteJpegPreviewsBypassRecompression() {
+        val source = shot(7).cover.copy(size = 8L shl 20)
+        val jpeg = byteArrayOf(-1, -40, 12, 23, -1, -39)
+        assertTrue(jpeg.isCompactPreviewOf(source))
+        assertFalse(jpeg.isCompactPreviewOf(source.copy(size = jpeg.size.toLong())))
+        assertFalse(byteArrayOf().isCompactPreviewOf(source))
+        assertFalse(jpeg.copyOf(5).isCompactPreviewOf(source))
+        assertFalse((jpeg + ByteArray(33000) + jpeg).isCompactPreviewOf(source))
+    }
+
     @Test fun samplesOnePerDayThenDispersedShotsAndCoversEveryRemainingPhotoOnce() {
         val shots = (1..15).map { shot(it, if (it <= 9) "20261220" else "20261219") } +
             shot(16, "unknown")
@@ -60,6 +70,22 @@ class PreviewPlanTest {
         assertEquals(6L, plan.next(null)!!.id)
         assertEquals(3L, plan.next(null)!!.id)
         assertNull(plan.next(october))
+    }
+
+    @Test fun everyDayGetsThreeEarlyChancesEvenWhenTheVisibleMonthKeepsChanging() {
+        val dates = listOf("20260202", "20260131", "20260201", "20260130")
+        val plan = PreviewPlan(dates.flatMapIndexed { i, date ->
+            (1..5).map { shot(i * 10 + it, date) }
+        })
+        val order = (0 until 20).map { turn ->
+            val candidate = plan.next(YearMonth.of(2026, if (turn % 2 == 0) 1 else 2))!!
+            if (turn % 3 != 0) plan.offer(candidate, tile(128))
+            candidate.id.toInt()
+        }
+        assertEquals(listOf(11,1,31,21,13,3,33,23,15,5,35,25), order.take(12))
+        assertEquals(20, order.distinct().size)
+        assertTrue(plan.covers.values.all { it.size == 1 })
+        assertNull(plan.next(null))
     }
 
     @Test fun missAndUnknownDateDoNotBlockIdleFill() {

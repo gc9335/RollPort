@@ -11,6 +11,7 @@ import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
 import java.util.UUID
 import kotlin.concurrent.thread
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -29,6 +30,7 @@ internal class PtpIp private constructor(
     private var transaction = 0
     private lateinit var device: PtpDevice
     private var partial = false
+    private val window = TransferWindow()
     override val model get() = device.model
     override val identity get() = device.model + "/" + device.serial
     @Volatile private var closed = false
@@ -168,10 +170,25 @@ internal class PtpIp private constructor(
 
     private var extended = false
     private val storageByHandle = HashMap<Int, Int>()
+    private val exifEnds = HashMap<Int, Int>()
     // If a visible tile follows prefetch, reuse its prefix when EXIF had no thumbnail.
     // Bound this separately from the disk cache to at most four 96 KiB prefixes.
     private val pendingJpegHeaders = LinkedHashMap<Int, ByteArray>()
     fun takeMissingPreviewPrefix(handle: Int) = pendingJpegHeaders.remove(handle)
+    // A detailed tile and the viewer ask Nikon for the exact same FHD JPEG.
+    // Only retain compressed previews for this enumeration, never original files.
+    private val recentFhd = LinkedHashMap<Int, ByteArray>(16, 0.75f, true)
+    private var fhdBytes = 0
+
+    private fun retainFhd(handle: Int, jpeg: ByteArray) {
+        val limit = 4 * 1024 * 1024
+        if (jpeg.size > limit) return
+        while (recentFhd.size >= 12 || fhdBytes + jpeg.size > limit) {
+            fhdBytes -= recentFhd.remove(recentFhd.keys.first())!!.size
+        }
+        recentFhd[handle] = jpeg
+        fhdBytes += jpeg.size
+    }
     private val unavailablePreviews = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
     override val canUpgradeThumbnail get() = 0x920f in device.operations && 0x920f !in unavailablePreviews
     private val embeddedAngles = java.util.concurrent.ConcurrentHashMap<Int, Int>()
@@ -179,7 +196,10 @@ internal class PtpIp private constructor(
 
     override fun handles(): IntArray {
         storageByHandle.clear()
+        exifEnds.clear()
         pendingJpegHeaders.clear()
+        recentFhd.clear()
+        fhdBytes = 0
         embeddedAngles.clear()
         val storage = data(0x1004, 65536).ids()
         val result = ArrayList<Int>()
@@ -220,6 +240,13 @@ internal class PtpIp private constructor(
         val prefix = data(0x9431, count, handle, 0, 0, count, 0)
         requireTransfer(prefix.size == count, "未完整收到照片信息，请重新读取")
         var photo = staPhoto(handle, storage, length, prefix, previous) ?: return null
+        // An embedded JPEG is wholly inside APP1. Avoid requesting the rest
+        // of the old 96 KiB window for every thumbnail on an STA connection.
+        exifEnds.remove(handle)
+        if (!photo.raw && length > 96 * 1024) {
+            val end = jpegTiffRange(prefix)?.last?.plus(1)
+            if (end != null && end in 16 until 96 * 1024) exifEnds[handle] = end
+        }
         sourceOrientation(prefix)?.let { embeddedAngles[handle] = it }
         // A JPEG supplies the date while listing a new pair. When verifying a cached
         // native NEF, however, the camera's own Exif time is required for identity.
@@ -268,7 +295,9 @@ internal class PtpIp private constructor(
         }
         if (!extended || handle !in storageByHandle) return null
         // Prefetch never follows a missing JPEG thumbnail into a full original.
-        val headSize = if (visibleJpegSize in 1L..(96L * 1024)) visibleJpegSize.toInt() else 96 * 1024
+        val exifEnd = exifEnds[handle]
+        val headSize = if (visibleJpegSize in 1L..(96L * 1024)) visibleJpegSize.toInt()
+            else exifEnd ?: (96 * 1024)
         val header = pendingJpegHeaders.remove(handle)
             ?: data(0x9431, headSize, handle, 0, 0, headSize, 0)
         val jpeg = header.size >= 2 && header[0] == 0xff.toByte() && header[1] == 0xd8.toByte()
@@ -276,7 +305,10 @@ internal class PtpIp private constructor(
         sourceOrientation(tiff)?.let { embeddedAngles[handle] = it }
         embeddedThumb(tiff)?.let { return it }
         if (jpeg) {
-            val image = completeSmallJpeg(header, visibleJpegSize) { offset, count ->
+            // The final bytes in APP1 can themselves be an EOI marker. They do
+            // not mean that the complete source file was received.
+            val image = if (exifEnd != null && visibleJpegSize == 0L) null
+            else completeSmallJpeg(header, visibleJpegSize) { offset, count ->
                 part(handle, offset, count)
             }
             if (image == null && (visibleJpegSize == 0L || visibleJpegSize in LARGE_GRID_JPEG)) {
@@ -291,11 +323,15 @@ internal class PtpIp private constructor(
     override fun largeThumbnail(handle: Int): ByteArray? = picture(handle, false)
 
     private fun picture(handle: Int, dense: Boolean): ByteArray? {
+        if (!dense) recentFhd[handle]?.let { return it }
         for (op in if (dense) listOf(0x90c4) else listOf(0x920f, 0x90c4)) {
             if (op !in device.operations || op in unavailablePreviews) continue
             try {
                 val bytes = data(op, 12 * 1024 * 1024, handle)
-                if (bytes.size >= 4 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte()) return bytes
+                if (bytes.size >= 4 && bytes[0] == 0xff.toByte() && bytes[1] == 0xd8.toByte()) {
+                    if (op == 0x920f) retainFhd(handle, bytes)
+                    return bytes
+                }
             } catch (e: CameraResponse) {
                 if (e.code == 0x2005 || extended && e.code == 0x200f) unavailablePreviews.add(op)
             }
@@ -316,21 +352,37 @@ internal class PtpIp private constructor(
     override fun copy(photo: Photo, output: OutputStream, progress: (Long) -> Unit) {
         val handle = photo.id.toInt()
         var offset = 0L
-        // Let each partial operation finish before observing cancellation. This keeps
-        // the command stream in sync and avoids a reconnect for the next selection.
+        // Report committed writes within each request. On cancellation drain just
+        // this PTP transaction before leaving, so the next selection can reuse it.
         while ((partial || extended) && offset < photo.size) {
-            val size = minOf(2L * 1024 * 1024, photo.size - offset)
+            val size = window.size(photo.size - offset)
+            var cancelled: CancellationException? = null
+            var reported = 0L
+            val onWrite: (Long) -> Unit = { received ->
+                if (received < size && cancelled == null) {
+                    try {
+                        progress(offset + received)
+                        reported = received
+                    } catch (e: CancellationException) {
+                        cancelled = e
+                    }
+                }
+            }
+            val started = System.nanoTime()
             val count = try {
-                if (extended) request(0x9431, intArrayOf(handle, offset.toInt(), 0, size.toInt(), 0), output, size) {}
-                else request(0x101b, intArrayOf(handle, offset.toInt(), size.toInt()), output, size) {}
+                if (extended) request(0x9431, intArrayOf(handle, offset.toInt(), 0, size.toInt(), 0), output, size, onWrite)
+                else request(0x101b, intArrayOf(handle, offset.toInt(), size.toInt()), output, size, onWrite)
             } catch (e: CameraResponse) {
+                if (window.retrySmaller(size, e.code)) continue
                 if (extended || offset > 0 || e.code !in listOf(0x2005, 0x2006, 0x201d)) throw e
                 partial = false
                 break
             }
+            cancelled?.let { throw it }
             requireTransfer(count in 1..size, "分块读取提前结束")
+            window.completed(size, count, System.nanoTime() - started)
             offset += count
-            progress(offset)
+            if (reported != count) progress(offset)
         }
         if (!partial && !extended) {
             val received = request(0x1009, intArrayOf(handle), output, photo.size, progress)
@@ -343,6 +395,11 @@ internal class PtpIp private constructor(
     private class Payload : ByteArrayOutputStream() {
         fun reserve(length: Long) {
             if (length > 0 && count == 0) buf = ByteArray(length.toInt())
+        }
+        fun receive(input: DataInputStream, length: Int) {
+            // The transaction has already checked both the declaration and the limit.
+            input.readFully(buf, count, length)
+            count += length
         }
         fun finish(): ByteArray = if (count == buf.size) buf else toByteArray()
     }
@@ -376,6 +433,7 @@ internal class PtpIp private constructor(
         output.frame(6, payload)
         var expected: Long? = null
         var received = 0L
+        var buffered = 0
         var ended = false
         while (true) {
             val length = input.number().toLong() and 0xffffffffL
@@ -395,14 +453,28 @@ internal class PtpIp private constructor(
                     val declared = expected ?: throw IOException("缺少数据起始包")
                     requireTransfer(received + left <= limit && (declared == -1L || received + left <= declared))
                     while (left > 0) {
-                        val n = minOf(left, scratch.size.toLong()).toInt()
-                        input.readFully(scratch, 0, n)
-                        target.write(scratch, 0, n)
+                        val n = minOf(left, (scratch.size - buffered).toLong()).toInt()
+                        if (target is Payload && declared >= 0L) target.receive(input, n)
+                        else {
+                            // PTP packets can be only a few KiB. Reuse the existing
+                            // scratch space and coalesce adjacent writes to MediaStore.
+                            input.readFully(scratch, buffered, n)
+                            buffered += n
+                        }
                         left -= n
                         received += n
-                        progress(received)
+                        if (buffered == scratch.size) {
+                            target.write(scratch, 0, buffered)
+                            buffered = 0
+                            progress(received)
+                        }
                     }
                     ended = type == 12
+                    if (ended && buffered > 0) {
+                        target.write(scratch, 0, buffered)
+                        buffered = 0
+                        progress(received)
+                    }
                 }
                 7 -> {
                     requireTransfer(length in 14..34 && (length - 14) % 4 == 0L)

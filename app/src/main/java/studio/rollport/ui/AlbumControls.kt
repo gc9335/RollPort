@@ -26,6 +26,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.TransformOrigin
@@ -34,11 +35,13 @@ import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalViewConfiguration
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -65,7 +68,13 @@ internal data class ZoomAnchor(
     val relativeY: Float = 0.5f,
     val generation: Int = 0,
     val fromDensity: Float = 0f,
-    val fromLayout: AlbumLayout? = null
+    val fromLayout: AlbumLayout? = null,
+    val pinTop: Boolean = false
+)
+
+internal data class ScrollTopRequest(
+    val id: Int,
+    val target: LazyGridState
 )
 
 private const val ALBUM_PREFS = "album_ui"
@@ -89,14 +98,17 @@ internal class AlbumNavigation(context: Context? = null) {
     val dayGrid get() = if (focusedDay == null) timelineGrid else focusGrid
 
     val monthOverviewGrid = LazyGridState()
+    private val monthGrids = HashMap<YearMonth?, LazyGridState>()
     var monthGrid by mutableStateOf(LazyGridState())
         private set
     var month by mutableStateOf<YearMonth?>(null)
         private set
-    var monthDetailOpen by mutableStateOf(false)
-        private set
+    private var monthDetailStored by mutableStateOf(false)
+    // 仅在按月视图且非日历单日聚焦时暴露为月详情态，切去全部/按日时不影响返回键与侧滑，切回按月时无缝还原当月详情与滚动位置
+    val monthDetailOpen: Boolean
+        get() = period == Period.MONTH && monthDetailStored && focusedDay == null
 
-    val inMonthOverview: Boolean get() = period == Period.MONTH && !monthDetailOpen && focusedDay == null
+    val inMonthOverview: Boolean get() = period == Period.MONTH && !monthDetailStored && focusedDay == null
 
     val allGrid = LazyGridState()
 
@@ -108,10 +120,38 @@ internal class AlbumNavigation(context: Context? = null) {
 
     var jump by mutableStateOf<LocalDate?>(null)
     var zoomAnchor by mutableStateOf<ZoomAnchor?>(null)
+    var scrollTopRequest by mutableStateOf<ScrollTopRequest?>(null)
     var lastSelectedDate by mutableStateOf<LocalDate?>(null)
     var pinching by mutableStateOf(false)
     var lastStartPadPx by mutableFloatStateOf(0f)
+    // 非 State 的实时网格容器坐标与横滑位移（仅在点击/绘制阶段读取，滚动和拖拽中零重组）
+    var gridRootLeftPx: Float = 0f
+    var gridRootTopPx: Float = 0f
+    var timelineTranslationX: Float = 0f
+    var lastTileCornerDp: Dp = 7.dp
+    val swipeOffsetPx = mutableFloatStateOf(0f)
     private var zoomGeneration = 0
+    private var scrollTopSeq = 0
+
+    private fun gridForMonth(value: YearMonth?): LazyGridState =
+        monthGrids.getOrPut(value) { LazyGridState() }
+
+    fun requestScrollToTop() {
+        val target = grid
+        if (target.firstVisibleItemIndex == 0 && target.firstVisibleItemScrollOffset == 0) return
+        zoomAnchor = null
+        jump = null
+        scrollTopRequest = ScrollTopRequest(++scrollTopSeq, target)
+    }
+
+    fun findTileBoundsInRoot(shotId: Long): Rect? {
+        if (inMonthOverview) return null
+        val tile = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.key == shotId } ?: return null
+        if (tile.size.width <= 0 || tile.size.height <= 0) return null
+        val left = gridRootLeftPx + tile.offset.x.toFloat() + lastStartPadPx
+        val top = gridRootTopPx + tile.offset.y.toFloat()
+        return Rect(left, top, left + tile.size.width.toFloat(), top + tile.size.height.toFloat())
+    }
 
     val grid: LazyGridState
         get() = when {
@@ -143,19 +183,38 @@ internal class AlbumNavigation(context: Context? = null) {
         if (inMonthOverview) return lastSelectedDate ?: shots.firstOrNull()?.date
         val info = grid.layoutInfo
         val items = info.visibleItemsInfo
+        if (items.isEmpty()) return lastSelectedDate ?: shots.firstOrNull()?.date
+
+        // 先用 O(1) 下标直命中，避免 O(visible * N) 嵌套全表遍历
+        var idToDate: HashMap<Long, LocalDate?>? = null
+        fun dateOf(itemIndex: Int, id: Long): LocalDate? {
+            val direct = shots.getOrNull(itemIndex)
+            if (direct != null && direct.id == id) return direct.date
+            val map = idToDate ?: HashMap<Long, LocalDate?>(shots.size * 2).also { m ->
+                for (shot in shots) m[shot.id] = shot.date
+                idToDate = m
+            }
+            return map[id]
+        }
+
         lastSelectedDate?.let { picked ->
             val pickedVisible = items.any { item ->
                 val id = item.key as? Long ?: return@any false
-                shots.firstOrNull { it.id == id }?.date == picked
+                dateOf(item.index, id) == picked
             }
             if (pickedVisible || (!grid.canScrollForward && grid.canScrollBackward)) return picked
         }
-        val key = if (grid.canScrollBackward && !grid.canScrollForward) {
-            items.lastOrNull { it.key is Long }?.key
+        val targetItem = if (grid.canScrollBackward && !grid.canScrollForward) {
+            items.lastOrNull { it.key is Long }
         } else {
-            items.firstOrNull { it.key is Long }?.key
+            items.firstOrNull { it.key is Long }
         }
-        return (shots.firstOrNull { it.id == key } ?: shots.firstOrNull())?.date
+        val targetId = targetItem?.key as? Long
+        return if (targetId != null) {
+            dateOf(targetItem.index, targetId) ?: shots.firstOrNull()?.date
+        } else {
+            shots.firstOrNull()?.date
+        }
     }
 
     fun markFocusedDate(date: LocalDate?) {
@@ -175,6 +234,7 @@ internal class AlbumNavigation(context: Context? = null) {
         period = Period.DAY
         jump = null
         zoomAnchor = null
+        scrollTopRequest = null
         calendarOpen = false
     }
 
@@ -183,65 +243,85 @@ internal class AlbumNavigation(context: Context? = null) {
         period = beforeCalendar
         zoomAnchor = null
         jump = null
+        scrollTopRequest = null
     }
 
     fun openMonthDetail(value: YearMonth?) {
         month = value
-        monthDetailOpen = true
-        monthGrid = LazyGridState()
+        monthDetailStored = true
+        monthGrid = gridForMonth(value)
         zoomAnchor = null
         jump = null
+        scrollTopRequest = null
         lastSelectedDate = null
     }
 
     fun chooseMonth(value: YearMonth?) {
-        if (month != value || !monthDetailOpen) {
+        if (month != value || !monthDetailStored) {
             month = value
-            monthDetailOpen = true
-            monthGrid = LazyGridState()
+            monthDetailStored = true
+            monthGrid = gridForMonth(value)
             zoomAnchor = null
             jump = null
+            scrollTopRequest = null
             lastSelectedDate = null
         }
     }
 
     fun leaveMonthDetail() {
-        monthDetailOpen = false
+        monthDetailStored = false
         zoomAnchor = null
         jump = null
+        scrollTopRequest = null
         lastSelectedDate = null
     }
 
     fun open(next: Period, currentShots: List<Shot>) {
-        if (next == period && focusedDay == null && !monthDetailOpen) return
-        val anchor = visibleDate(currentShots)
+        // 单点已选中标签（含月详情单点「按月」、聚焦当天单点「按日」）不退出当前子视图也不回顶，退出交给返回入口
+        if (next == period) return
         focusedDay = null
+        monthDetailStored = false
         zoomAnchor = null
-        lastSelectedDate = anchor
-        monthDetailOpen = false
-        jump = if (next == Period.MONTH) null else anchor
+        scrollTopRequest = null
+        lastSelectedDate = null
+        jump = null
         period = next
     }
+
+    private fun isAtListTop(): Boolean =
+        grid.firstVisibleItemIndex == 0 && grid.firstVisibleItemScrollOffset <= 2
 
     fun setLayoutMode(next: AlbumLayout) {
         if (next == layout) return
         val prevLayout = layout
         if (!inMonthOverview) {
-            val info = grid.layoutInfo
-            val pivot = Offset(info.viewportSize.width / 2f, info.viewportSize.height / 2f)
-            val item = info.visibleItemsInfo.filter { it.key is Long }.minByOrNull {
-                val center = Offset(it.offset.x + lastStartPadPx + it.size.width / 2f, it.offset.y + it.size.height / 2f)
-                (center - pivot).getDistanceSquared()
-            }
-            if (item != null) {
+            if (isAtListTop()) {
                 zoomAnchor = ZoomAnchor(
-                    id = item.key as Long,
-                    targetY = item.offset.y + item.size.height / 2f,
-                    relativeY = 0.5f,
+                    id = 0L,
+                    targetY = 0f,
+                    relativeY = 0f,
                     generation = ++zoomGeneration,
                     fromDensity = density,
-                    fromLayout = prevLayout
+                    fromLayout = prevLayout,
+                    pinTop = true
                 )
+            } else {
+                val info = grid.layoutInfo
+                val pivot = Offset(info.viewportSize.width / 2f, info.viewportSize.height / 2f)
+                val item = info.visibleItemsInfo.filter { it.key is Long }.minByOrNull {
+                    val center = Offset(it.offset.x + lastStartPadPx + it.size.width / 2f, it.offset.y + it.size.height / 2f)
+                    (center - pivot).getDistanceSquared()
+                }
+                if (item != null) {
+                    zoomAnchor = ZoomAnchor(
+                        id = item.key as Long,
+                        targetY = item.offset.y + item.size.height / 2f,
+                        relativeY = 0.5f,
+                        generation = ++zoomGeneration,
+                        fromDensity = density,
+                        fromLayout = prevLayout
+                    )
+                }
             }
         }
         layout = next
@@ -276,22 +356,34 @@ internal class AlbumNavigation(context: Context? = null) {
         val prevDensity = density
         if (abs(target - prevDensity) > 0.005f) {
             if (!inMonthOverview) {
-                val info = grid.layoutInfo
-                val pivot = focus ?: Offset(info.viewportSize.width / 2f, info.viewportSize.height / 2f)
-                val item = info.visibleItemsInfo.filter { it.key is Long }.minByOrNull {
-                    val center = Offset(it.offset.x + lastStartPadPx + it.size.width / 2f, it.offset.y + it.size.height / 2f)
-                    (center - pivot).getDistanceSquared()
-                }
-                if (item != null) {
-                    val relY = ((pivot.y - item.offset.y) / item.size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                if (focus == null && isAtListTop()) {
                     zoomAnchor = ZoomAnchor(
-                        id = item.key as Long,
-                        targetY = pivot.y,
-                        relativeY = relY,
+                        id = 0L,
+                        targetY = 0f,
+                        relativeY = 0f,
                         generation = ++zoomGeneration,
                         fromDensity = prevDensity,
-                        fromLayout = layout
+                        fromLayout = layout,
+                        pinTop = true
                     )
+                } else {
+                    val info = grid.layoutInfo
+                    val pivot = focus ?: Offset(info.viewportSize.width / 2f, info.viewportSize.height / 2f)
+                    val item = info.visibleItemsInfo.filter { it.key is Long }.minByOrNull {
+                        val center = Offset(it.offset.x + lastStartPadPx + it.size.width / 2f, it.offset.y + it.size.height / 2f)
+                        (center - pivot).getDistanceSquared()
+                    }
+                    if (item != null) {
+                        val relY = ((pivot.y - item.offset.y) / item.size.height.coerceAtLeast(1)).coerceIn(0f, 1f)
+                        zoomAnchor = ZoomAnchor(
+                            id = item.key as Long,
+                            targetY = pivot.y,
+                            relativeY = relY,
+                            generation = ++zoomGeneration,
+                            fromDensity = prevDensity,
+                            fromLayout = layout
+                        )
+                    }
                 }
             }
             density = target
@@ -312,9 +404,18 @@ internal fun SlidingTabs(
     active: Int,
     onSelect: (Int) -> Unit,
     modifier: Modifier = Modifier,
-    compact: Boolean = false
+    compact: Boolean = false,
+    onDoubleTapActive: ((Int) -> Unit)? = null
 ) {
-    val position = animateFloatAsState(active.toFloat(), spring(0.82f, 500f), label = "tab")
+    val reduceMotion = LocalReduceMotion.current
+    val doubleTapTimeout = LocalViewConfiguration.current.doubleTapTimeoutMillis
+    var lastTapIndex by remember { mutableIntStateOf(-1) }
+    var lastTapUptime by remember { mutableLongStateOf(0L) }
+    val position = animateFloatAsState(
+        active.toFloat(),
+        if (reduceMotion) tween(0) else spring(0.82f, 500f),
+        label = "tab"
+    )
     val height = if (compact) 34.dp else 40.dp
     Surface(
         modifier = modifier,
@@ -343,7 +444,23 @@ internal fun SlidingTabs(
                             .width(cell)
                             .height(height)
                             .clip(CircleShape)
-                            .selectable(active == i, role = Role.Tab) { onSelect(i) },
+                            .selectable(active == i, role = Role.Tab) {
+                                if (onDoubleTapActive == null) {
+                                    onSelect(i)
+                                } else {
+                                    val now = android.os.SystemClock.uptimeMillis()
+                                    val isSecondTap = i == lastTapIndex && (now - lastTapUptime) <= doubleTapTimeout
+                                    if (isSecondTap && i == active) {
+                                        lastTapIndex = -1
+                                        lastTapUptime = 0L
+                                        onDoubleTapActive(i)
+                                    } else {
+                                        lastTapIndex = i
+                                        lastTapUptime = now
+                                        onSelect(i)
+                                    }
+                                }
+                            },
                         contentAlignment = Alignment.Center
                     ) {
                         Text(
@@ -768,7 +885,8 @@ internal fun AlbumDock(
             Period.entries.map { it.label }, album.period.ordinal,
             onSelect = { album.open(Period.entries[it], shots) },
             modifier = Modifier.weight(1f).albumSwipe(true, album, shots, tray = true),
-            compact = compact
+            compact = compact,
+            onDoubleTapActive = { album.requestScrollToTop() }
         )
         CalendarEntry(onCalendar, size = if (compact) 40.dp else 48.dp)
     }

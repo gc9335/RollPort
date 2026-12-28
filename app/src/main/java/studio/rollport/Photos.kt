@@ -7,9 +7,42 @@ import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
 
-/** Only an explicitly viewed JPEG is staged, and it can be reused when the user saves it. */
+/** Private staging files owned by one camera session, accessed under its I/O lock. */
+internal class StagedJpegs {
+    private val recent = LinkedHashMap<Photo, File>(4, 0.75f, true)
+
+    operator fun get(photo: Photo): File? {
+        val file = recent[photo] ?: return null
+        if (file.length() == photo.size) return file
+        recent.remove(photo)
+        file.delete()
+        return null
+    }
+
+    // Keep at most three recent sources. A very large frame export can use its
+    // own single file, as before, but cannot coexist with other staged files.
+    fun retain(photo: Photo, file: File): Boolean {
+        if (photo.raw || photo.size <= 0 || file.length() != photo.size) return false
+        val old = recent.put(photo, file)
+        if (old != null && old != file) old.delete()
+        var bytes = recent.keys.sumOf { it.size }
+        while (recent.size > 1 && (recent.size > 3 || bytes > (96L shl 20))) {
+            val victim = recent.keys.first()
+            bytes -= victim.size
+            recent.remove(victim)?.delete()
+        }
+        return true
+    }
+
+    fun clear() {
+        recent.values.forEach { it.delete() }
+        recent.clear()
+    }
+}
+
+/** Only a visible JPEG may stage an original. Background prefetch never does. */
 internal class Photos(private val directory: File) {
-    private var cache: Pair<Photo, File>? = null
+    private val originals = StagedJpegs()
     private val angles = mutableMapOf<Photo, Int>()
     // Two decoded Z 30 previews can already exceed the viewer's bitmap budget on
     // lower-memory phones. Keep a few compressed renders for back-swipes in this session.
@@ -20,15 +53,12 @@ internal class Photos(private val directory: File) {
     fun clear() {
         angles.clear()
         staPreviews.evictAll()
-        clearPreview()
+        originals.clear()
     }
 
-    private fun clearPreview() {
-        cache?.second?.delete()
-        cache = null
-    }
+    fun isCached(photo: Photo) = originals[photo] != null
 
-    fun isCached(photo: Photo) = cache?.first == photo && cache?.second?.length() == photo.size
+    fun retainVisible(photo: Photo, file: File) = originals.retain(photo, file)
 
     private fun companionAngle(camera: Camera, shot: Shot) = shot.companionRaw?.let { raw ->
         angles[raw]?.takeIf { it in 1..8 } ?: camera.readOrientation(raw)
@@ -42,7 +72,7 @@ internal class Photos(private val directory: File) {
     }
 
     fun writeOriginal(camera: Camera, photo: Photo, output: FileOutputStream, progress: (Long) -> Unit) {
-        val cached = cache?.takeIf { it.first == photo && it.second.length() == photo.size }?.second
+        val cached = originals[photo]
         if (cached == null) {
             camera.copy(photo, output, progress)
             return
@@ -61,18 +91,17 @@ internal class Photos(private val directory: File) {
     }
 
     private fun original(camera: Camera, photo: Photo, progress: (Long) -> Unit = {}): File {
-        if (!isCached(photo)) {
-            clearPreview()
-            val tmp = File.createTempFile("view", ".jpg", directory)
-            try {
-                tmp.outputStream().use { camera.copy(photo, it, progress) }
-                requireTransfer(tmp.length() == photo.size, "未能完整读取原图")
-                cache = photo to tmp
-            } finally {
-                if (cache == null) tmp.delete()
-            }
+        originals[photo]?.let { return it }
+        val tmp = File.createTempFile("view", ".jpg", directory)
+        var retained = false
+        try {
+            tmp.outputStream().use { camera.copy(photo, it, progress) }
+            retained = originals.retain(photo, tmp)
+            requireTransfer(retained, "未能完整读取原图")
+            return tmp
+        } finally {
+            if (!retained) tmp.delete()
         }
-        return requireNotNull(cache).second
     }
 
     private fun header(camera: Camera, file: Photo, size: Int): ByteArray? =

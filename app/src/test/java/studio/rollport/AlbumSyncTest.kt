@@ -9,6 +9,29 @@ class AlbumSyncTest {
         handle, "DSC_$handle.JPG", 7_500_000, 5568, 3712, "20261226T174231", slot, 98
     ))
 
+    @Test fun savedMarksCheck509FileSizesInTwoProviderQueries() {
+        val calls = mutableListOf<Int>()
+        val marked = verifiedDownloads((1..509).asSequence().map { it + 1000L to shot(it) }, { ids ->
+            calls.add(ids.size)
+            ids.filterNot { it == 1001L || it == 1509L }
+                .associateWith { if (it == 1257L) 1234L else 7_500_000L }
+        }) { error("successful query must not retry per file") }
+        assertEquals(listOf(256, 253), calls)
+        assertEquals((2L..508L).toSet() - 257L, marked)
+    }
+
+    @Test fun providerRejectingBulkQueriesFallsBackOnlyForTheAffectedChunk() {
+        val checked = mutableListOf<Long>()
+        val matches = verifiedDownloads((1..260).asSequence().map { it.toLong() to shot(it) }, { ids ->
+            if (ids.first() == 1L) mapOf(255L to 7_500_000L) else null
+        }) {
+            checked.add(it.id)
+            it.id == 259L
+        }
+        assertEquals(listOf(257L, 258L, 259L, 260L), checked)
+        assertEquals(setOf(255L, 259L), matches)
+    }
+
     @Test fun warmCameraOnlyProbesThreeOutOf1786Files() = runBlocking {
         val files = (1..1786).associateWith { shot(it) }
         val reads = mutableListOf<Int>()

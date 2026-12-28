@@ -41,3 +41,20 @@ internal suspend fun reconcileAlbum(
 
 internal fun Photo.cacheKey(): String =
     listOf(storageId, parentId, id, name, size, taken, width, height).joinToString("|")
+
+/** A present but truncated, pending or trashed media entry must not count as a download. */
+internal fun verifiedDownloads(
+    known: Sequence<Pair<Long, Photo>>,
+    query: (List<Long>) -> Map<Long, Long>?,
+    fallback: (Photo) -> Boolean
+): Set<Long> {
+    val saved = mutableSetOf<Long>()
+    for (group in known.chunked(256)) {
+        val sizes = query(group.map { it.first })
+        for ((id, photo) in group) {
+            val present = if (sizes != null) sizes[id] == photo.size else fallback(photo)
+            if (present) saved.add(photo.id)
+        }
+    }
+    return saved
+}

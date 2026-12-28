@@ -2,6 +2,7 @@ package studio.rollport
 
 import org.junit.Assert.*
 import org.junit.Test
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
@@ -154,6 +155,44 @@ class PtpIpTest {
             camera.copy(media, output) {}
             assertArrayEquals(jpeg, output.toByteArray())
             assertFalse(camera.isClosed)
+        }
+    }
+
+    @Test fun staAsksOnlyForTheDeclaredApp1SegmentForAnEmbeddedThumbnail() {
+        val card = 0x10001
+        val id = 0x09000007
+        val thumb = byteArrayOf(-1, -40, 12, 34, -1, -39)
+        val tiff = le(8180).apply {
+            putShort(0x4949).putShort(42).putInt(8)
+            putShort(1).putShort(274).putShort(3).putInt(1).putInt(6).putInt(48)
+            position(48)
+            putShort(2)
+            putShort(513).putShort(4).putInt(1).putInt(8000)
+            putShort(514).putShort(4).putInt(1).putInt(thumb.size)
+            position(8000)
+            put(thumb)
+        }.array()
+        val header = byteArrayOf(-1, -40, -1, -31, 31, -4, 69, 120, 105, 102, 0, 0) + tiff
+        simulation(false, {
+            command(0x1004, 2)
+            data(2, le(8).putInt(1).putInt(card).array())
+            command(0x1007, 3, card, 0, 0)
+            data(3, le(8).putInt(1).putInt(id).array())
+            command(0x1008, 4, id)
+            response(4, 0x200f)
+            command(0x9421, 5, id)
+            data(5, le(8).putLong(4_000_000L).array())
+            command(0x9431, 6, id, 0, 0, 4096, 0)
+            data(6, header.copyOf(4096))
+            command(0x100a, 7, id)
+            response(7, 0x200f)
+            command(0x9431, 8, id, 0, 0, 8192, 0)
+            data(8, header)
+        }, listOf(0x1007, 0x9421, 0x9431), sta = true) { camera ->
+            assertEquals(id, camera.handles().single())
+            val media = requireNotNull(camera.info(id))
+            assertArrayEquals(thumb, camera.visibleThumbnail(media, true))
+            assertEquals(6, camera.knownOrientation(id))
         }
     }
 
@@ -370,6 +409,32 @@ class PtpIpTest {
         }
     }
 
+    @Test fun fullTileToViewerReusesOnlyTheFhdJpegAndInvalidatesOnRefresh() {
+        val full = byteArrayOf(-1, -40, 1, -1, -39)
+        val medium = byteArrayOf(-1, -40, 2, -1, -39)
+        val changed = byteArrayOf(-1, -40, 3, -1, -39)
+        simulation(false, {
+            command(0x920f, 2, 7)
+            send(9, le(12).putInt(2).putLong(full.size.toLong()).array())
+            send(10, le(4).putInt(2).array() + full.take(2))
+            send(12, le(4).putInt(2).array() + full.drop(2))
+            response(2)
+            command(0x90c4, 3, 7)
+            data(3, medium)
+            command(0x1004, 4)
+            data(4, le(4).putInt(0).array())
+            command(0x920f, 5, 7)
+            data(5, changed)
+        }, listOf(0x90c4, 0x920f)) { camera ->
+            assertArrayEquals(full, camera.thumbnail(7))
+            assertArrayEquals(full, camera.largeThumbnail(7))
+            assertArrayEquals(medium, camera.thumbnail(7, true))
+            assertArrayEquals(full, camera.largeThumbnail(7))
+            assertTrue(camera.handles().isEmpty())
+            assertArrayEquals(changed, camera.largeThumbnail(7))
+        }
+    }
+
     @Test fun overviewDoesNotRequestFhdWhenMediumIsUnsupported() {
         val jpeg = byteArrayOf(-1, -40, 2, -1, -39)
         simulation(false, {
@@ -453,6 +518,114 @@ class PtpIpTest {
             camera.copy(photo, output) { progress.add(it) }
             assertArrayEquals(bytes, output.toByteArray())
             assertEquals(11L, progress.last())
+        }
+    }
+
+    @Test fun tinyPacketsAreWrittenInBoundedBlocksAndEmptyEndFlushesTheTail() {
+        val bytes = ByteArray(581_509) { (it * 19).toByte() }
+        val origin = photo.copy(size = bytes.size.toLong())
+        simulation(false, {
+            command(0x1009, 2, origin.id.toInt())
+            send(9, le(12).putInt(2).putLong(origin.size).array())
+            for (from in bytes.indices step 8191) {
+                send(10, le(4).putInt(2).array() + bytes.copyOfRange(from, minOf(bytes.size, from + 8191)))
+            }
+            send(12, le(4).putInt(2).array())
+            response(2)
+        }) { camera ->
+            val output = ByteArrayOutputStream()
+            val progress = mutableListOf<Long>()
+            camera.copy(origin, output) { progress.add(it) }
+            assertArrayEquals(bytes, output.toByteArray())
+            assertEquals(listOf(262144L, 524288L, origin.size), progress)
+        }
+    }
+
+    @Test fun partialProgressReflectsWrittenBytesAcrossRequests() {
+        val block = 2 * 1024 * 1024
+        val step = 256 * 1024
+        val bytes = ByteArray(block + step + 17) { (it % 251).toByte() }
+        val original = photo.copy(size = bytes.size.toLong())
+        simulation(true, {
+            command(0x101b, 2, photo.id.toInt(), 0, block)
+            data(2, bytes.copyOfRange(0, block))
+            command(0x101b, 3, photo.id.toInt(), block, bytes.size - block)
+            data(3, bytes.copyOfRange(block, bytes.size))
+        }) { camera ->
+            val output = ByteArrayOutputStream()
+            val progress = mutableListOf<Long>()
+            camera.copy(original, output) {
+                assertEquals(output.size().toLong(), it)
+                progress.add(it)
+            }
+            assertArrayEquals(bytes, output.toByteArray())
+            assertEquals((1L..9L).map { it * step } + original.size, progress)
+        }
+    }
+
+    @Test fun cancellingInsidePartialReadDrainsOnlyThisRequestAndKeepsSession() {
+        val block = 2 * 1024 * 1024
+        val original = photo.copy(size = block * 2L)
+        simulation(true, {
+            command(0x101b, 2, photo.id.toInt(), 0, block)
+            data(2, ByteArray(block))
+            command(0x101b, 3, photo.id.toInt(), 0, 1)
+            data(3, byteArrayOf(42))
+        }) { camera ->
+            val progress = mutableListOf<Long>()
+            val output = ByteArrayOutputStream()
+            assertThrows(CancellationException::class.java) {
+                camera.copy(original, output) {
+                    progress.add(it)
+                    throw CancellationException("test interrupted save")
+                }
+            }
+            assertEquals(block, output.size())
+            assertFalse(camera.isClosed)
+            assertArrayEquals(byteArrayOf(42), camera.part(photo.id.toInt(), 0, 1))
+            assertEquals(listOf(256L * 1024), progress)
+        }
+    }
+
+    @Test fun rejectedLargerReadRetriesSameOffsetWithoutDuplicatingBytesOrClosingSession() {
+        val block = 2 * 1024 * 1024
+        val original = photo.copy(size = 3L * block + 7)
+        val bytes = ByteArray(original.size.toInt()) { (it % 239).toByte() }
+        simulation(true, {
+            var offset = 0
+            var tx = 2
+            var rejected = false
+            while (offset < bytes.size) {
+                val p = receive(6)
+                assertEquals(1, p.int)
+                assertEquals(0x101b, p.u16())
+                assertEquals(tx, p.int)
+                assertEquals(original.id.toInt(), p.int)
+                assertEquals(offset, p.int)
+                val size = p.int
+                if (size > block) {
+                    assertFalse(rejected)
+                    rejected = true
+                    response(tx++, 0x201d)
+                } else {
+                    assertEquals(minOf(block, bytes.size - offset), size)
+                    data(tx++, bytes.copyOfRange(offset, offset + size))
+                    offset += size
+                }
+            }
+            command(0x101b, tx, original.id.toInt(), 3, 1)
+            data(tx, byteArrayOf(bytes[3]))
+        }) { camera ->
+            val result = ByteArrayOutputStream()
+            var last = 0L
+            camera.copy(original, result) {
+                assertTrue(it > last)
+                assertEquals(result.size().toLong(), it)
+                last = it
+            }
+            assertEquals(original.size, last)
+            assertArrayEquals(bytes, result.toByteArray())
+            assertArrayEquals(byteArrayOf(bytes[3]), camera.part(original.id.toInt(), 3, 1))
         }
     }
 

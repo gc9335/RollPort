@@ -53,9 +53,68 @@ internal class ShotIndex {
         .thenByDescending { it.id }
     private val ordered = ArrayList<Shot>()
 
+    private companion object { const val BLOCK = 128 }
+
+    // A camera normally lists newest first and sends a JPEG and its NEF together.
+    // Share the published prefix, but keep the last capture in the snapshot itself:
+    // adding its mate must not change a list already being drawn on another thread.
+    private class Snapshot(
+        private val blocks: Array<Array<Shot?>>,
+        override val size: Int,
+        private val last: Shot,
+        private val pairs: Int
+    ) : AbstractList<Shot>(), RandomAccess {
+        override fun get(index: Int): Shot {
+            if (index !in indices) throw IndexOutOfBoundsException("index=$index, size=$size")
+            return if (index == size - 1) last else checkNotNull(blocks[index / BLOCK][index % BLOCK])
+        }
+
+        // StateFlow compares same-sized lists as each NEF arrives. A change in
+        // pair count already proves they differ, wherever that NEF was inserted.
+        override fun equals(other: Any?): Boolean {
+            if (other is Snapshot) {
+                if (size != other.size || pairs != other.pairs) return false
+                if (blocks === other.blocks) return last == other.last
+            }
+            return super.equals(other)
+        }
+
+        override fun hashCode() = super.hashCode()
+    }
+
+    private var blocks = emptyArray<Array<Shot?>>()
+    private var sharedCount = 0
+    private var pairCount = 0
+
+    private fun invalidateFrom(index: Int) {
+        // Out-of-order capture: keep only complete blocks preceding the insertion.
+        if (index < sharedCount) {
+            blocks = blocks.copyOfRange(0, index / BLOCK)
+            sharedCount = blocks.size * BLOCK
+        }
+    }
+
+    private fun replace(index: Int, pair: Shot) {
+        ordered[index] = pair
+        if (index >= sharedCount) return
+        // Some bodies enumerate every JPEG before the corresponding RAW range.
+        // Copy just the changed block, leaving all earlier screens untouched.
+        val part = index / BLOCK
+        blocks = blocks.copyOf()
+        blocks[part] = blocks[part].copyOf()
+        blocks[part][index % BLOCK] = pair
+    }
+
     private fun insert(shot: Shot) {
+        if (ordered.isEmpty() || order.compare(ordered.last(), shot) < 0) {
+            ordered.add(shot)
+            return
+        }
         val index = ordered.binarySearch(shot, order)
-        if (index < 0) ordered.add(-index - 1, shot)
+        if (index < 0) {
+            invalidateFrom(-index - 1)
+            ordered.add(-index - 1, shot)
+        }
     }
 
     fun add(file: Photo) {
@@ -77,10 +136,17 @@ internal class ShotIndex {
         if (other != null && other.cover.raw != file.raw && sameCapture(other, one)) {
             singles.remove(matched)
             if (nikon != null) nikonPairs.remove(nikon)
-            ordered.removeAt(ordered.binarySearch(other, order))
+            val index = if (ordered.last() === other) ordered.lastIndex else ordered.binarySearch(other, order)
             val jpeg = if (file.raw) other.cover else file
             val raw = if (file.raw) file else other.cover
-            insert(Shot(other.id, jpeg, raw))
+            val pair = Shot(other.id, jpeg, raw)
+            pairCount++
+            if (order.compare(other, pair) == 0) replace(index, pair)
+            else {
+                invalidateFrom(index)
+                ordered.removeAt(index)
+                insert(pair)
+            }
         } else {
             singles[key] = one
             if (nikon != null) nikonPairs[nikon] = key
@@ -96,7 +162,21 @@ internal class ShotIndex {
         return a.date == null || b.date == null || a.date == b.date
     }
 
-    fun snapshot(): List<Shot> = ArrayList(ordered)
+    fun snapshot(): List<Shot> {
+        if (ordered.isEmpty()) return emptyList()
+        val end = ordered.lastIndex
+        val count = (end + BLOCK - 1) / BLOCK
+        if (count > blocks.size) {
+            val old = blocks
+            blocks = Array(count) { old.getOrNull(it) ?: arrayOfNulls(BLOCK) }
+        }
+        // Only write to positions outside the bounds of every earlier snapshot.
+        while (sharedCount < end) {
+            blocks[sharedCount / BLOCK][sharedCount % BLOCK] = ordered[sharedCount]
+            sharedCount++
+        }
+        return Snapshot(blocks, ordered.size, ordered.last(), pairCount)
+    }
 }
 
 /** In a mixed batch JPEG mode must never silently include a large RAW-only shot. */

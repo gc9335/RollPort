@@ -86,6 +86,19 @@ class StaMediaTest {
         return header + bytes
     }
 
+    @Test fun declaredExifEndIsAvailableInTheShortCataloguePrefix() {
+        val bytes = app1(directory().copyOf(26321))
+        val withJfif = bytes.take(2).toByteArray() + byteArrayOf(-1, -32, 0, 4, 1, 2) + bytes.drop(2)
+        val prefix = withJfif.copyOf(4096)
+        val range = requireNotNull(jpegTiffRange(prefix))
+        assertEquals(18, range.first)
+        assertEquals(withJfif.size, range.last + 1)
+        assertEquals(4096 - 18, jpegTiff(prefix).size)
+        assertArrayEquals(jpeg, embeddedThumb(jpegTiff(withJfif)))
+        assertNull(jpegTiffRange(withJfif.copyOf(17)))
+        assertNull(jpegTiffRange(byteArrayOf(-1, -40, -1, -31, 0, 1)))
+    }
+
     @Test fun usesTheCameraThumbAndDoesNotAssumeAnAbsoluteApp1Offset() {
         val tiff = directory()
         val direct = app1(tiff)

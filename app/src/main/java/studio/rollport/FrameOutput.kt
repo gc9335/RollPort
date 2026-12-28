@@ -46,7 +46,8 @@ internal suspend fun exportPicked(context: Context, uri: Uri, spec: FrameSpec, i
 
 /** Takes ownership of the full-size input. The source photo and unedited download stay untouched. */
 internal suspend fun writeFrame(
-    context: Context, pixels: FramePixels, stem: String, spec: FrameSpec, info: CaptureInfo, shot: Shot?
+    context: Context, pixels: FramePixels, stem: String, spec: FrameSpec, info: CaptureInfo, shot: Shot?,
+    destination: PhotoStore = PhotoStore(context), beforePublish: suspend () -> Unit = {}
 ) {
     val owner = currentCoroutineContext()
     val rendered = try {
@@ -57,7 +58,7 @@ internal suspend fun writeFrame(
     }
     try {
         owner.ensureActive()
-        PhotoStore(context).saveCopy(stem, info.taken ?: shot?.captured) { out ->
+        destination.saveCopy(stem, info.taken ?: shot?.captured, beforePublish) { out ->
             requireTransfer(rendered.compress(Bitmap.CompressFormat.JPEG, 96, out), "无法编码 JPG")
             owner.ensureActive()
         }

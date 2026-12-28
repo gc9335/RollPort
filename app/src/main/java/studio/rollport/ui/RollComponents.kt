@@ -209,7 +209,7 @@ internal fun RollPrimaryPillButton(
         ) {
             if (loading) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(16.dp),
+                    modifier = Modifier.size(16.dp).graphicsLayer(),
                     strokeWidth = 2.dp,
                     color = contentColor
                 )
@@ -367,6 +367,7 @@ private fun RollTransferStrip(
                 modifier = Modifier
                     .fillMaxWidth()
                     .height(3.5.dp)
+                    .graphicsLayer()
                     .clip(CircleShape)
                     .background(RollPalette.SurfaceSubtle)
                     .drawBehind {

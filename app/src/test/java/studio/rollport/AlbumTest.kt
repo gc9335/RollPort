@@ -13,6 +13,71 @@ class AlbumTest {
         snapshot()
     }
 
+    @Test fun publishedListsSurviveAppendsEarlyAndLatePairsAndChangesInOrder() {
+        val index = ShotIndex()
+        val history = mutableListOf<Pair<List<Shot>, List<Shot>>>()
+        val files = (220 downTo 1).flatMap { number ->
+            val jpeg = photo(number * 2L, "IMG_$number.JPG")
+            val raw = photo(number * 2L + 1, "IMG_$number.NEF")
+            when (number % 4) {
+                0 -> listOf(raw, jpeg)
+                1 -> listOf(jpeg, raw)
+                2 -> listOf(raw)
+                else -> listOf(jpeg)
+            }
+        } + (2..220 step 4).map { photo(it * 2L, "IMG_$it.JPG") } +
+            listOf(photo(800, "IMG_800.JPG"), photo(777, "IMG_777.JPG", "20261228T000000"))
+        for (file in files) {
+            index.add(file)
+            val snapshot = index.snapshot()
+            assertEquals(snapshot, index.snapshot())
+            history.add(snapshot to snapshot.toList())
+        }
+        for ((published, copy) in history) {
+            assertEquals(copy, published)
+            assertEquals(published, copy)
+            assertEquals(copy.hashCode(), published.hashCode())
+            assertEquals(copy.drop(1), published.subList(1, published.size))
+            assertThrows(IndexOutOfBoundsException::class.java) { published[published.size] }
+        }
+        assertEquals(222, index.snapshot().size)
+        assertEquals(777L, index.snapshot().first().id)
+        assertEquals(165, index.snapshot().count { it.paired })
+    }
+
+    @Test fun entireRawRangeCanArriveAfterTheJpegsWithoutChangingOldPages() {
+        val files = (509 downTo 1).map { photo(it.toLong(), "J_$it.JPG") }
+        val index = ShotIndex()
+        files.forEach(index::add)
+        val original = index.snapshot()
+        var before = original
+        for ((i, jpg) in files.withIndex()) {
+            index.add(jpg.copy(id = jpg.id + 1000, name = jpg.name.dropLast(3) + "NEF", raw = true))
+            val after = index.snapshot()
+            assertNotEquals(before, after)
+            assertFalse(before[i].paired)
+            assertTrue(after[i].paired)
+            assertEquals(jpg.id, after[i].id)
+            before = after
+        }
+        assertTrue(original.none { it.paired })
+        assertTrue(before.all { it.paired })
+        assertEquals(files, before.map { it.jpeg })
+    }
+
+    @Test fun laterJpegCanChangeSortOrderAcrossTheDayBoundary() {
+        val index = ShotIndex()
+        index.add(photo(4, "A.NEF", "20261224T235959"))
+        index.add(photo(2, "B.JPG", "20261225T000000"))
+        index.add(photo(1, "C.JPG", "20261221T100000"))
+        val before = index.snapshot()
+        index.add(photo(6, "A.JPG", "20261225T000001"))
+        assertEquals(listOf(4L, 2L, 1L), index.snapshot().map { it.id })
+        assertEquals(LocalDate.of(2026, 12, 25), index.snapshot().first().date)
+        assertEquals(listOf(2L, 4L, 1L), before.map { it.id })
+        assertNull(before[1].jpeg)
+    }
+
     @Test fun oneTileForAPairInEitherOrderWithStableIdAndJpegCover() {
         val raw = photo(1, "_DSC0101.NEF")
         val jpg = photo(2, "_dsc0101.JpG")
@@ -29,6 +94,23 @@ class AlbumTest {
             assertEquals(listOf(jpg), shot.files(DownloadFormat.JPG))
             assertEquals(listOf(jpg, raw), shot.files(DownloadFormat.BOTH))
         }
+    }
+
+    @Test fun rangeRestoresTheOriginalSelectionThroughLongJumpsAndReversals() {
+        val ids = (1000L downTo 1L).toList()
+        for (original in listOf(setOf(992L, 1L), (20L..100L).toSet())) {
+            val range = PhotoRange(ids, 50L, original)
+            for (end in listOf(50L, 51L, 53L, 49L, 2L, 998L, 0L, 1L, 1000L, 50L)) {
+                val segment = minOf(50L, end)..maxOf(50L, end)
+                val expected = when {
+                    end !in ids -> original
+                    50L in original -> original - segment.toSet()
+                    else -> original + segment
+                }
+                assertEquals(expected, range.through(end))
+            }
+        }
+        assertEquals(setOf(1L), PhotoRange(ids, -1, setOf(1L)).through(3L))
     }
 
     @Test fun noCollisionAcrossFoldersCardsDatesOrDuplicateFormats() {

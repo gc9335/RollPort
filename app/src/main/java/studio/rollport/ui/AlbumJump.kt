@@ -8,7 +8,7 @@ import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
@@ -131,20 +131,36 @@ internal fun DayScrubber(
     chosenDay: Int?,
     modifier: Modifier = Modifier
 ) {
-    val visible by remember(grid, days) {
-        derivedStateOf {
-            if (grid.canScrollBackward && !grid.canScrollForward) days.lastIndex
-            else days.dayAt(grid.firstVisibleItemIndex)
+    var picking by remember { mutableStateOf(false) }
+
+    // 普通滚动中通过 snapshotFlow 异步收起倒计时旧浮签，不把 isScrollInProgress 订阅到组合层
+    LaunchedEffect(grid, railState) {
+        snapshotFlow { grid.isScrollInProgress }.collect { moving ->
+            if (moving && !railState.dragging && railState.visible) {
+                railState.visible = false
+            }
         }
     }
-    var picking by remember { mutableStateOf(false) }
+
+    // 仅在时间条可见、拖拽或日期弹窗打开时跟踪网格首项日期，日常滚动 0 次触发重组
+    val visible by remember(grid, days, railState) {
+        derivedStateOf {
+            if (!railState.visible && !railState.dragging && !picking) {
+                0
+            } else if (grid.canScrollBackward && !grid.canScrollForward) {
+                days.lastIndex
+            } else {
+                days.dayAt(grid.firstVisibleItemIndex)
+            }
+        }
+    }
     val current = (chosenDay ?: visible).coerceIn(0, days.lastIndex)
 
     AlbumDateRail(
         count = days.size,
         current = current,
-        label = days[current].title(),
-        scrolling = grid.isScrollInProgress,
+        label = if (railState.visible || railState.dragging) days[current].title() else "",
+        scrolling = false,
         onSeek = onSeekDay,
         onPickDate = { picking = true },
         railState = railState,
@@ -185,11 +201,12 @@ internal fun rememberDaySeekController(
     album: AlbumNavigation
 ): Pair<Int?, (Int) -> Unit> {
     var chosen by remember(grid, days) { mutableStateOf<Int?>(null) }
-    val moving by grid.interactionSource.collectIsDraggedAsState()
-    LaunchedEffect(moving) {
-        if (moving) {
-            chosen = null
-            album.lastSelectedDate = null
+    LaunchedEffect(grid) {
+        grid.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                chosen = null
+                album.lastSelectedDate = null
+            }
         }
     }
     val scope = rememberCoroutineScope()

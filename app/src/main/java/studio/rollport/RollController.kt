@@ -12,6 +12,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -94,6 +97,7 @@ internal class RollController(private val app: Application) {
         val decodeSlots = Semaphore(3)
         val readers = ConcurrentHashMap<Int, Mutex>()
         val unverified = mutableSetOf<Int>()
+        var catalogueVersion = 0L
         var reusedCatalogue: Map<Int, Photo?> = emptyMap()
 
         // Before staging or saving an original, confirm the precise cached object under the PTP lock.
@@ -373,13 +377,8 @@ internal class RollController(private val app: Application) {
         savedCheck?.cancel()
         val snapshot = state.value
         savedCheck = appScope.launch(Dispatchers.IO) {
-            val existing = mutableSetOf<Long>()
-            for (shot in snapshot.shots) {
-                ensureActive()
-                for (photo in shot.files(DownloadFormat.BOTH)) {
-                    if (destination.saved(current.camera.identity, photo)) existing.add(photo.id)
-                }
-            }
+            val existing = destination.savedInAlbum(current.camera.identity, snapshot.shots)
+            ensureActive()
             state.update { if (it.session == snapshot.session && store === destination)
                 it.copy(saved = it.saved + existing) else it }
         }
@@ -399,7 +398,10 @@ internal class RollController(private val app: Application) {
             val checkpoint = linkedMapOf<Int, Photo?>()
             try {
                 val previous = disk.catalogue(identity, camera is PtpIp)
-                val ids = current.io.withLock { camera.handles() }
+                val ids = current.io.withLock {
+                    current.catalogueVersion++
+                    camera.handles()
+                }
                 suspend fun read(id: Int): Photo? {
                     if (!readyToRead.value) readyToRead.first { it }
                     return current.io.withLock {
@@ -435,6 +437,7 @@ internal class RollController(private val app: Application) {
                 // is still arriving. Only use idle checkpoints, never hold up a visible tile.
                 val seeded = HashSet<LocalDate>()
                 val upcoming = ArrayDeque<Shot>()
+                val hasDownloads = delta.pending.isNotEmpty() && store.hasRecords()
                 // Publish each resolved photo immediately. Only disk transactions are batched.
                 for (handle in delta.pending) {
                     ensureActive()
@@ -446,11 +449,11 @@ internal class RollController(private val app: Application) {
                         val shots = album.snapshot()
                         state.update { if (it.session == session) it.copy(shots = shots) else it }
                         if (!photo.raw && delta.pending.size > 32) {
-                            val seed = Shot(photo.id, photo)
+                            val seed = shots.last().takeIf { it.cover === photo } ?: Shot(photo.id, photo)
                             if (seed.date != null && seeded.add(seed.date)) upcoming.addLast(seed)
                         }
                         val destination = store
-                        if (destination.saved(identity, photo)) state.update {
+                        if (hasDownloads && destination.saved(identity, photo)) state.update {
                             if (it.session == session && destination === store) it.copy(saved = it.saved + photo.id) else it
                         }
                     }
@@ -604,10 +607,41 @@ internal class RollController(private val app: Application) {
                 current.io.withLock { current.files.originalOrientation(current.camera, shot) }
             } else null
         val angle = previewOrientation(image.width, image.height, tagged, original)
-        return AlbumCache.Tile(Photos.rotate(image, angle), dense, original)
+        val preview = bytes.takeIf { dense && angle == 1 && it.isCompactPreviewOf(shot.cover) }
+        return AlbumCache.Tile(Photos.rotate(image, angle), dense, original, encodedPreview = preview)
     }
 
-    private suspend fun warmOne(current: Session, shot: Shot, waitForIdle: Boolean = true): ByteArray? {
+    /** Never show a legacy placeholder before its orientation has been resolved. */
+    private suspend fun correctedTile(
+        current: Session, shot: Shot, tile: AlbumCache.Tile, localOnly: Boolean
+    ): AlbumCache.Tile? {
+        if (!tile.legacy) return tile
+        val camera = current.camera
+        val known = camera.knownOrientation(shot.cover.id.toInt())
+        val angle = when {
+            known != null || tile.bitmap.height > tile.bitmap.width -> known
+            localOnly -> return null
+            else -> current.thumbnailSlots.withPermit {
+                current.io.withLock { current.files.originalOrientation(camera, shot) }
+            }
+        }
+        // Mirror and 180-degree transforms leave the shape unchanged. The old
+        // pixels may already include them, so refresh just this preview once.
+        if (angle != null && angle in 2..4) {
+            if (localOnly) return null
+            val bytes = current.thumbnailSlots.withPermit {
+                current.io.withLock { camera.thumbnail(shot.cover.id.toInt(), tile.compact) }
+            } ?: return null
+            return decodeThumb(current, shot, bytes, tile.compact, angle)?.also {
+                disk.remember(camera.identity, shot.cover, it)
+            }
+        }
+        return disk.orientLegacy(camera.identity, shot.cover, tile, angle)
+    }
+
+    private suspend fun warmOne(
+        current: Session, shot: Shot, waitForIdle: Boolean = true, repair: Boolean = false
+    ): ByteArray? {
         val identity = current.camera.identity
         val photo = shot.cover
         val handle = photo.id.toInt()
@@ -620,24 +654,32 @@ internal class RollController(private val app: Application) {
                 continue
             }
             try {
+                if (repair) {
+                    val tile = disk.thumbnail(identity, photo, dense = true)
+                    if (tile != null && tile.legacy) {
+                        val fixed = correctedTile(current, shot, tile, localOnly = false) ?: return null
+                        fixed.bitmap.recycle()
+                    }
+                }
                 // A visible request could have persisted this shot while the plan was running.
                 disk.signature(identity, photo)?.let { return it }
                 if (!disk.hasRoom()) return null
-                if (idle(current) && current.io.tryLock()) {
-                    val bytes = try {
-                        if (idle(current)) current.camera.thumbnail(handle, dense = true) ?: return null
-                        else null
+                // One read may overlap the previous tile's JPEG encode. Queue behind
+                // that short read instead of sleeping 40 ms on every overlap.
+                if (waitForIdle) current.io.lock() else if (!current.io.tryLock()) return null
+                val bytes = try {
+                    if (idle(current)) current.camera.thumbnail(handle, dense = true) ?: return null
+                    else null
+                } finally {
+                    current.io.unlock()
+                }
+                if (bytes != null) {
+                    currentCoroutineContext().ensureActive()
+                    val tile = decodeThumb(current, shot, bytes, dense = true) ?: return null
+                    try {
+                        return disk.remember(identity, photo, tile, background = true)
                     } finally {
-                        current.io.unlock()
-                    }
-                    if (bytes != null) {
-                        currentCoroutineContext().ensureActive()
-                        val tile = decodeThumb(current, shot, bytes, dense = true) ?: return null
-                        try {
-                            return disk.remember(identity, photo, tile, background = true)
-                        } finally {
-                            tile.bitmap.recycle()
-                        }
+                        tile.bitmap.recycle()
                     }
                 }
             } finally {
@@ -649,9 +691,10 @@ internal class RollController(private val app: Application) {
         return null
     }
 
-    private suspend fun fillCache(current: Session, shots: List<Shot>) {
+    private suspend fun fillCache(current: Session, shots: List<Shot>) = coroutineScope {
         val identity = current.camera.identity
-        val inventory = disk.inventory(identity)
+        val legacy = hashSetOf<String>()
+        val inventory = disk.inventory(identity, legacy)
         val plan = PreviewPlan(shots)
         var changed = false
         var lastUpdate = 0L
@@ -670,8 +713,24 @@ internal class RollController(private val app: Application) {
             lastUpdate = now
         }
 
+        suspend fun warm(shot: Shot, repair: Boolean): ByteArray? = try {
+            warmOne(current, shot, repair = repair)
+        } catch (e: IOException) {
+            if (current.camera is PtpIp && current.camera.isClosed) throw e
+            null
+        }
+
+        fun record(result: ByteArray?) {
+            if (result != null) cached++
+            else if (!disk.hasRoom()) noRoom = true
+            else skipped++
+        }
+
+        // A day cover affects the very next candidate. Once those choices have
+        // settled, allow just one following read while encoding the previous one.
+        var pending: Deferred<ByteArray?>? = null
         while (active === current) {
-            currentCoroutineContext().ensureActive()
+            ensureActive()
             val shot = plan.next(visibleMonth) ?: break
             val key = shot.cover.cacheKey()
             val present = inventory.containsKey(key)
@@ -683,21 +742,24 @@ internal class RollController(private val app: Application) {
                 cached++
             } else {
                 publish()
-                if (!noRoom && !disk.hasRoom()) noRoom = true
-                if (noRoom) continue
-                try {
-                    signature = warmOne(current, shot)
-                } catch (e: IOException) {
-                    if (current.camera is PtpIp && current.camera.isClosed) throw e
+                val repair = key in legacy
+                if (noRoom && !repair) continue
+                if (plan.lookingForCover) {
+                    signature = warm(shot, repair)
+                    record(signature)
+                } else {
+                    val following = async { warm(shot, repair) }
+                    pending?.let { record(it.await()) }
+                    pending = following
                 }
-                if (signature != null) cached++ else skipped++
             }
             if (signature != null && plan.lookingForCover && plan.offer(shot, signature)) {
                 changed = true
                 publish()
             }
         }
-        currentCoroutineContext().ensureActive()
+        pending?.let { record(it.await()) }
+        ensureActive()
         publish(force = true)
         if (active === current && state.value.session == token) {
             val detail = when {
@@ -730,7 +792,7 @@ internal class RollController(private val app: Application) {
     }
 
     private suspend fun recoverTile(
-        current: Session, photo: Photo, prefix: ByteArray, dense: Boolean
+        current: Session, photo: Photo, prefix: ByteArray, dense: Boolean, catalogueVersion: Long
     ): AlbumCache.Tile? {
         // Only visible compositions request this fallback. A fling cancels the delay.
         delay(1050)
@@ -739,6 +801,7 @@ internal class RollController(private val app: Application) {
         return current.missingPreviewSlot.withPermit {
             if (!disk.hasTemporarySpace(photo.size)) return@withPermit null
             val tmp = java.io.File.createTempFile("view", ".jpg", app.cacheDir)
+            var retained = false
             try {
                 val complete = tmp.outputStream().use { out ->
                     readMissingPreview(photo, prefix, out) { offset, size ->
@@ -748,7 +811,7 @@ internal class RollController(private val app: Application) {
                         }
                         currentCoroutineContext().ensureActive()
                         current.io.withLock {
-                            if (active !== current) return@withLock null
+                            if (active !== current || current.catalogueVersion != catalogueVersion) return@withLock null
                             current.verify(photo)
                             camera.part(handle, offset, size)
                         }
@@ -758,9 +821,16 @@ internal class RollController(private val app: Application) {
                 currentCoroutineContext().ensureActive()
                 val bitmap = Photos.decode(tmp, if (dense) 384 else 960) ?: return@withPermit null
                 val angle = camera.knownOrientation(handle) ?: sourceOrientation(prefix)
+                // This fallback already read the entire JPEG. Hand it off to the
+                // viewer and save path rather than downloading it a second time.
+                current.io.withLock {
+                    if (active === current && current.catalogueVersion == catalogueVersion) {
+                        retained = current.files.retainVisible(photo, tmp)
+                    }
+                }
                 AlbumCache.Tile(Photos.rotate(bitmap, angle ?: 1), dense, angle)
             } finally {
-                tmp.delete()
+                if (!retained) tmp.delete()
             }
         }
     }
@@ -784,28 +854,8 @@ internal class RollController(private val app: Application) {
             lock.withLock {
                 val cached = current.decodeSlots.withPermit { disk.thumbnail(camera.identity, photo, dense) }
                 if (localOnly && cached == null) return@media null
-                val local = if (cached?.legacy == true) {
-                    // Old tiles contain rendered pixels, not EXIF. Never rotate a tall tile twice.
-                    val known = camera.knownOrientation(handle)
-                    val angle = if (known != null || cached.bitmap.height > cached.bitmap.width) known else {
-                        if (onCompact != null) withContext(Dispatchers.Main.immediate) { onCompact(cached.bitmap) }
-                        if (localOnly) return@media null
-                        // Cancel during fast scrolling and keep header requests out of the save queue.
-                        delay(100)
-                        current.thumbnailSlots.withPermit {
-                            current.io.withLock { current.files.originalOrientation(camera, shot) }
-                        }
-                    }
-                    // Mirroring and 180° rotation leave the dimensions unchanged. For those rare
-                    // files re-read the camera thumbnail once rather than applying a transform twice.
-                    if (angle != null && angle in 2..4) {
-                        if (localOnly) {
-                            if (onCompact != null) withContext(Dispatchers.Main.immediate) { onCompact(cached.bitmap) }
-                            return@media null
-                        }
-                        cached.copy(sourceAngle = angle)
-                    } else disk.orientLegacy(camera.identity, photo, cached, angle)
-                } else cached
+                val local = cached?.let { correctedTile(current, shot, it, localOnly) }
+                if (localOnly && local == null) return@media null
                 val usable = local != null && !local.legacy &&
                     (dense || !local.compact || localOnly || !camera.canUpgradeThumbnail)
                 val result = if (usable) checkNotNull(local).bitmap else {
@@ -813,9 +863,11 @@ internal class RollController(private val app: Application) {
                         withContext(Dispatchers.Main.immediate) { onCompact(local.bitmap) }
                     }
                     // Let the viewport settle before upgrading a compact image.
-                    delay(if (local != null) 240 else if (dense) 80 else 48)
+                    if (local != null) delay(240)
+                    else if (scrolling || !current.firstThumb.get()) delay(if (dense) 80 else 48)
                     // Limit whole in-flight images (including decode/encode), not just socket reads.
                     var prefix: ByteArray? = null
+                    var catalogueVersion = 0L
                     val compact = dense && local?.compact != false
                     fun remember(tile: AlbumCache.Tile) {
                         disk.remember(camera.identity, photo, tile)
@@ -826,12 +878,15 @@ internal class RollController(private val app: Application) {
                                 if (result == null && local == null && camera is PtpIp &&
                                     !photo.raw && photo.size in LARGE_GRID_JPEG) {
                                     prefix = camera.takeMissingPreviewPrefix(handle)
+                                    catalogueVersion = current.catalogueVersion
                                 }
                             }
                         }
                         bytes?.let { decodeThumb(current, shot, it, compact, local?.sourceAngle) }?.also(::remember)
                     }
-                    val tile = normal ?: prefix?.let { recoverTile(current, photo, it, compact) }?.also(::remember)
+                    val tile = normal ?: prefix?.let {
+                        recoverTile(current, photo, it, compact, catalogueVersion)
+                    }?.also(::remember)
                         ?: return@media local?.bitmap
                     tile.bitmap
                 }
@@ -869,24 +924,36 @@ internal class RollController(private val app: Application) {
     suspend fun export(shot: Shot, spec: FrameSpec, info: CaptureInfo, includeRaw: Boolean) {
         val session = active ?: throw IOException("相机已断开")
         val destination = store
-        val owner = currentCoroutineContext().job
         try {
             withContext(Dispatchers.IO) {
+                val owner = currentCoroutineContext().job
+                val raw = shot.negative?.takeIf { includeRaw && !destination.saved(session.camera.identity, it) }
+                suspend fun saveRaw(photo: Photo) {
+                    val writer = currentCoroutineContext().job
+                    session.verify(photo)
+                    destination.save(session.camera.identity, photo, shot.publication(photo)) { out ->
+                        session.files.writeOriginal(session.camera, photo, out) { writer.ensureActive() }
+                        writer.ensureActive()
+                    }
+                    state.update { if (session === active && destination === store)
+                        it.copy(saved = it.saved + photo.id) else it }
+                }
+                // A document provider can expose files while they're still being
+                // written. Finish its RAW first and keep both writers serial.
+                val overlapRaw = shot.paired && destination.folder.tree == null
                 val pixels = session.io.withLock {
                     session.verify(shot.cover)
-                    val raw = shot.negative
-                    if (includeRaw && raw != null && !destination.saved(session.camera.identity, raw)) {
-                        if (raw != shot.cover) session.verify(raw)
-                        destination.save(session.camera.identity, raw, shot.publication(raw)) { out ->
-                            session.files.writeOriginal(session.camera, raw, out) { owner.ensureActive() }
-                            owner.ensureActive()
-                        }
-                        state.update { if (session === active) it.copy(saved = it.saved + raw.id) else it }
-                    }
+                    // A RAW-only shot must still be saved even if there is no embedded JPEG.
+                    if (raw != null && !overlapRaw) saveRaw(raw)
                     session.files.forFrame(session.camera, shot) { owner.ensureActive() }
                 }
-                // Every image supplies its own Exif. Preview data only fills gaps on the same shot.
-                writeFrame(app, pixels, shot.cover.name.substringBeforeLast('.'), spec, pixels.info.withFallback(info), shot)
+                // Once the JPEG pixels are local the camera is free to read the paired NEF.
+                // Keep the JPEG pending until the NEF has been verified and published.
+                val companion = if (raw != null && overlapRaw) async {
+                    session.io.withLock { saveRaw(raw) }
+                } else null
+                writeFrame(app, pixels, shot.cover.name.substringBeforeLast('.'), spec,
+                    pixels.info.withFallback(info), shot, destination) { companion?.await() }
             }
             log("已保存水印照片")
         } catch (e: IOException) {
@@ -940,36 +1007,40 @@ internal class RollController(private val app: Application) {
             var fromCamera = 0L
             val started = SystemClock.elapsedRealtime()
             val token = state.value.session
-            val owner = currentCoroutineContext().job
             var last = 0L
             try {
                 current.io.withLock {
-                    for (photo in queue) {
-                        ensureActive()
+                    // One camera reader. While Android indexes a completed file, start
+                    // reading the next one. SAF providers retain their serial behavior.
+                    downloadInOrder(queue, overlap = destination.folder.tree == null) { index, photo, ready ->
+                        val owner = currentCoroutineContext().job
+                        owner.ensureActive()
+                        val start = bytes
+                        bytes += photo.size
                         if (!destination.saved(current.camera.identity, photo)) {
                             current.verify(photo)
                             val cached = current.files.isCached(photo)
+                            val previous = fromCamera
+                            if (!cached) fromCamera += photo.size
                             val published = publication[photo.id] ?: photo
-                            destination.save(current.camera.identity, photo, published) { out ->
+                            destination.save(current.camera.identity, photo, published, ready) { out ->
                                 current.files.writeOriginal(current.camera, photo, out) { received ->
                                     owner.ensureActive()
                                     val now = SystemClock.elapsedRealtime()
                                     if (now - last >= 100 || received == photo.size) {
                                         last = now
-                                        val speed = (fromCamera + if (cached) 0L else received) * 1000.0 /
+                                        val speed = (previous + if (cached) 0L else received) * 1000.0 /
                                             (now - started).coerceAtLeast(1) / 1_000_000
                                         state.update {
                                             if (it.session != token) it else it.copy(progress =
-                                                Progress(complete, queue.size, published.name, bytes + received, total, speed))
+                                                Progress(index, queue.size, published.name, start + received, total, speed))
                                         }
                                     }
                                 }
                                 owner.ensureActive()
                             }
                             written.add(photo.id)
-                            if (!cached) fromCamera += photo.size
-                        }
-                        bytes += photo.size
+                        } else ready()
                         complete++
                         state.update { if (it.session != token) it else it.copy(saved = it.saved + photo.id) }
                     }

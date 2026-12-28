@@ -24,7 +24,6 @@ import studio.rollport.Shot
 
 internal data class PinchGhostTile(
     val image: ImageBitmap?,
-    val backdrop: TileBackdrop?,
     val left: Float,
     val top: Float,
     val width: Float,
@@ -82,7 +81,6 @@ internal fun capturePinchGhostSnapshot(
         tiles.add(
             PinchGhostTile(
                 image = bmp?.asImageBitmap(),
-                backdrop = bmp?.let { sampleTileBackdrop(it) },
                 left = item.offset.x.toFloat() + startPadPx,
                 top = top,
                 width = w,
@@ -153,7 +151,6 @@ internal fun PinchGhostOverlay(
     modifier: Modifier = Modifier
 ) {
     val outerClipPath = remember { Path() }
-    val innerClipPath = remember { Path() }
     Canvas(
         modifier = modifier
             .clipToBounds()
@@ -167,22 +164,19 @@ internal fun PinchGhostOverlay(
                 scaleY = s
             }
     ) {
-        // 柔和暖纸底随旧帧一起淡出，避免旧图缝隙过早透出新图重影，同时不绘制旧标题
-        drawRect(color = RollPalette.Paper.copy(alpha = 0.90f))
+        // 暖纸底随旧帧一起淡出（t=0 时完全遮盖新网格 1~2 帧校正，避免透底重影）
+        drawRect(color = RollPalette.Paper)
         val radius = CornerRadius(snapshot.cornerRadiusPx, snapshot.cornerRadiusPx)
         for (tile in snapshot.tiles) {
             val img = tile.image
-            val backdrop = tile.backdrop
-            if (img != null && backdrop != null && img.width > 0 && img.height > 0) {
-                drawFittedPhotoTile(
+            if (img != null && img.width > 0 && img.height > 0) {
+                drawCroppedPhotoTile(
                     image = img,
-                    backdrop = backdrop,
                     left = tile.left,
                     top = tile.top,
                     width = tile.width,
                     height = tile.height,
                     outerCornerPx = snapshot.cornerRadiusPx,
-                    clipPath = innerClipPath,
                     outerClipPath = outerClipPath
                 )
             } else {

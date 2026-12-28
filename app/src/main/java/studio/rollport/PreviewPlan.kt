@@ -35,7 +35,10 @@ internal class PreviewPlan(private val shots: List<Shot>) {
         }.iterator()
     }
 
-    private val days = ArrayDeque<Day>()
+    // Both queues have the same relative order. A month change must never scan or
+    // shift every other shooting day, even when that month's covers are complete.
+    private val days = LinkedHashSet<Day>()
+    private val priority = HashMap<YearMonth, ArrayDeque<Day>>()
     private val examined = HashSet<Long>()
     private var current: Day? = null
     private var bulkIndex = 0
@@ -44,22 +47,26 @@ internal class PreviewPlan(private val shots: List<Shot>) {
 
     init {
         for ((date, group) in shots.groupBy { it.date }) {
-            if (date != null) days.addLast(Day(date, group))
+            if (date == null) continue
+            val day = Day(date, group)
+            days.add(day)
+            priority.getOrPut(day.month) { ArrayDeque() }.addLast(day)
         }
     }
 
     fun next(month: YearMonth?): Shot? {
         while (days.isNotEmpty()) {
             // Give a newly opened month three early passes. A long burst cannot starve later months.
-            val index = if (month == null) 0 else days.indexOfFirst {
-                it.month == month && it.attempts < 3
-            }.coerceAtLeast(0)
-            val day = days.removeAt(index)
+            val day = month?.let { priority[it]?.firstOrNull() } ?: days.first()
+            days.remove(day)
+            val queue = priority.getValue(day.month)
+            if (day.attempts < 3) queue.removeFirst()
             if (day.signatures.size == 3 || !day.candidates.hasNext()) continue
             val photo = day.candidates.next()
             day.attempts++
             current = day
-            days.addLast(day)
+            days.add(day)
+            if (day.attempts < 3) queue.addLast(day)
             examined.add(photo.id)
             return photo
         }
@@ -85,6 +92,13 @@ internal class PreviewPlan(private val shots: List<Shot>) {
 internal const val PREVIEW_LIMIT = 2L shl 30
 internal const val STORAGE_RESERVE = 512L shl 20
 internal const val MAX_PREVIEW = 1 shl 20
+
+// Never pass a full original, an unterminated JPEG or a large render through to
+// the preview database. Non-eligible images still use the normal scaled encoder.
+internal fun ByteArray.isCompactPreviewOf(photo: Photo): Boolean =
+    size in 4..(32 * 1024) && size < photo.size &&
+        this[0] == 0xff.toByte() && this[1] == 0xd8.toByte() &&
+        this[lastIndex - 1] == 0xff.toByte() && last() == 0xd9.toByte()
 
 internal fun canPrefetch(bytes: Long, free: Long): Boolean =
     bytes <= PREVIEW_LIMIT - MAX_PREVIEW && free >= STORAGE_RESERVE + MAX_PREVIEW

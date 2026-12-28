@@ -8,7 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.scrollBy
-import androidx.compose.foundation.interaction.collectIsDraggedAsState
+import androidx.compose.foundation.interaction.DragInteraction
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
@@ -16,6 +16,7 @@ import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Text
 import androidx.compose.runtime.*
 import androidx.compose.runtime.snapshots.Snapshot
@@ -52,6 +53,7 @@ import studio.rollport.RollActions
 import studio.rollport.RollState
 import studio.rollport.photoDays
 import java.time.LocalDate
+import java.time.YearMonth
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -120,20 +122,58 @@ internal fun AlbumTimeline(
 ) {
     val period = album.period
     val overview = album.inMonthOverview
+    val focused = album.focusedDay != null
+    val activeMonth = if (period == Period.MONTH && album.monthDetailOpen) album.month else null
+    val reduceMotion = LocalReduceMotion.current
+    val activeGrid = album.grid
+    var handledScrollTopId by remember(album) { mutableIntStateOf(0) }
+
+    // 双击底部当前标签平滑回到对应视图顶部（用 handledScrollTopId 防重入，不改自身 key 避免中断平滑滚动）
+    LaunchedEffect(album.scrollTopRequest?.id, activeGrid) {
+        val req = album.scrollTopRequest ?: return@LaunchedEffect
+        if (req.id == handledScrollTopId) return@LaunchedEffect
+        handledScrollTopId = req.id
+        val target = req.target
+        if (target !== activeGrid) return@LaunchedEffect
+        if (target.firstVisibleItemIndex == 0 && target.firstVisibleItemScrollOffset == 0) return@LaunchedEffect
+        if (reduceMotion) {
+            target.scrollToItem(0, 0)
+        } else {
+            target.animateScrollToItem(0, 0)
+        }
+    }
 
     var previous by remember { mutableStateOf(period) }
     var previousOverview by remember { mutableStateOf(overview) }
+    var previousFocused by remember { mutableStateOf(focused) }
+    var previousMonth by remember { mutableStateOf<YearMonth?>(activeMonth) }
     val entry = remember { Animatable(0f) }
-    LaunchedEffect(period, overview) {
-        if (period != previous) {
-            entry.snapTo(if (period.ordinal > previous.ordinal) 1f else -1f)
-            previous = period
-            previousOverview = overview
-            entry.animateTo(0f, tween(205, easing = FastOutSlowInEasing))
-        } else if (overview != previousOverview) {
-            entry.snapTo(if (overview) -0.7f else 0.7f)
-            previousOverview = overview
-            entry.animateTo(0f, tween(195, easing = FastOutSlowInEasing))
+    LaunchedEffect(period, overview, focused, activeMonth, reduceMotion) {
+        val startOffset = when {
+            period != previous -> if (period.ordinal > previous.ordinal) 1f else -1f
+            overview != previousOverview -> if (overview) -0.7f else 0.7f
+            focused != previousFocused -> if (focused) 0.7f else -0.7f
+            period == Period.MONTH && !overview && activeMonth != previousMonth && previousMonth != null -> {
+                // months 按时间倒序：旧月在右（index 更大，点左箭头「上个拍摄月」从左滑入），新月在左（点右箭头「下个拍摄月」从右滑入）
+                val oldIdx = months.indexOfFirst { it.month == previousMonth }
+                val newIdx = months.indexOfFirst { it.month == activeMonth }
+                if (oldIdx >= 0 && newIdx >= 0 && oldIdx != newIdx) {
+                    if (newIdx > oldIdx) -0.72f else 0.72f
+                } else 0f
+            }
+            else -> 0f
+        }
+        previous = period
+        previousOverview = overview
+        previousFocused = focused
+        previousMonth = activeMonth
+        if (startOffset != 0f) {
+            if (reduceMotion) {
+                entry.snapTo(0f)
+            } else {
+                entry.snapTo(startOffset)
+                entry.animateTo(0f, tween(if (abs(startOffset) > 0.85f) 200 else 185, easing = FastOutSlowInEasing))
+            }
         }
     }
 
@@ -141,8 +181,11 @@ internal fun AlbumTimeline(
         modifier
             .fillMaxWidth()
             .graphicsLayer {
-                translationX = size.width * 0.11f * entry.value
-                alpha = 1f - abs(entry.value) * 0.42f
+                val dragX = album.swipeOffsetPx.floatValue
+                val tx = size.width * 0.11f * entry.value + dragX
+                album.timelineTranslationX = tx
+                translationX = tx
+                alpha = (1f - abs(entry.value) * 0.38f).coerceIn(0.62f, 1f)
             }
     ) {
         if (overview) {
@@ -159,11 +202,9 @@ internal fun AlbumTimeline(
             val grouped = period == Period.DAY
             val groups = remember(state.shots, grouped) { photoDays(state.shots, grouped) }
             val newest = state.shots.firstOrNull()?.id
-            val followNewest = remember(grid, newest) {
-                !grid.canScrollBackward && !grid.isScrollInProgress
-            }
             LaunchedEffect(grid, newest) {
-                if (followNewest && !album.pinching && album.jump == null && album.zoomAnchor == null && !grid.isScrollInProgress) {
+                val atTop = Snapshot.withoutReadObservation { !grid.canScrollBackward && !grid.isScrollInProgress }
+                if (atTop && !album.pinching && album.jump == null && album.zoomAnchor == null && !grid.isScrollInProgress) {
                     grid.scrollToItem(0)
                 }
             }
@@ -280,6 +321,9 @@ private fun DayGrid(
     val density = album.density
     val isMosaic = album.layout == AlbumLayout.MOSAIC
     val today = remember { LocalDate.now() }
+    val yesterday = remember(today) { today.minusDays(1) }
+    val reduceMotion = LocalReduceMotion.current
+    val latestReduceMotion by rememberUpdatedState(reduceMotion)
     val singleDay = album.focusedDay != null
     val haptic = LocalHapticFeedback.current
     val latestHaptic by rememberUpdatedState(haptic)
@@ -301,16 +345,18 @@ private fun DayGrid(
     val ghostProgress = remember(grid) { Animatable(0f) }
     val startedGhostId = remember(grid) { mutableIntStateOf(-1) }
     var ghostJob by remember(grid) { mutableStateOf<Job?>(null) }
-    val gridDragged by grid.interactionSource.collectIsDraggedAsState()
     val firstShotId = state.shots.firstOrNull()?.id
-    LaunchedEffect(gridDragged) {
-        if (gridDragged) {
-            stickyAnchor = null
-            rotationTracker.anchor = null
-            rotationTracker.pendingRestore = null
-            ghostJob?.cancel()
-            ghostSnapshot = null
-            startedGhostId.intValue = -1
+    // 通过协程监听 DragInteraction.Start 清理临时锚点，避免手指拖动开始/结束触发整个 DayGrid 重组
+    LaunchedEffect(grid) {
+        grid.interactionSource.interactions.collect { interaction ->
+            if (interaction is DragInteraction.Start) {
+                stickyAnchor = null
+                rotationTracker.anchor = null
+                rotationTracker.pendingRestore = null
+                ghostJob?.cancel()
+                ghostSnapshot = null
+                startedGhostId.intValue = -1
+            }
         }
     }
     LaunchedEffect(railState.dragging) {
@@ -323,8 +369,8 @@ private fun DayGrid(
             startedGhostId.intValue = -1
         }
     }
-    LaunchedEffect(album.jump) {
-        if (album.jump != null) {
+    LaunchedEffect(album.jump, album.scrollTopRequest?.id) {
+        if (album.jump != null || album.scrollTopRequest?.target === grid) {
             stickyAnchor = null
             rotationTracker.anchor = null
             rotationTracker.pendingRestore = null
@@ -467,7 +513,15 @@ private fun DayGrid(
         } else {
             if (selectionMode) 146.dp else 103.dp
         }
-        SideEffect { album.lastStartPadPx = startPadPx }
+        SideEffect {
+            album.lastStartPadPx = startPadPx
+            album.lastTileCornerDp = when {
+                effectiveCols <= 2 -> 12.dp
+                effectiveCols == 3 -> 7.dp
+                effectiveCols <= 5 -> 4.dp
+                else -> 2.dp
+            }
+        }
 
         val latestStartPadPx by rememberUpdatedState(startPadPx)
         val latestMaxWidth by rememberUpdatedState(maxWidth)
@@ -498,24 +552,6 @@ private fun DayGrid(
             startedGhostId.intValue = -1
         }
 
-        fun launchGhostFade(snapshot: PinchGhostSnapshot?) {
-            clearGhost()
-            if (snapshot == null) return
-            ghostSnapshot = snapshot
-            ghostJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                try {
-                    ghostProgress.snapTo(0f)
-                    startedGhostId.intValue = snapshot.id
-                    ghostProgress.animateTo(1f, tween(snapshot.durationMs, easing = FastOutSlowInEasing))
-                } finally {
-                    if (ghostSnapshot?.id == snapshot.id) {
-                        ghostSnapshot = null
-                        startedGhostId.intValue = -1
-                    }
-                }
-            }
-        }
-
         fun launchSettle(
             spec: SettleSpec,
             scrollTarget: Pair<Int, Int>?,
@@ -524,10 +560,17 @@ private fun DayGrid(
             anchorRelY: Float,
             anchorGen: Int?,
             updateSticky: Boolean,
-            skipResidualCorrection: Boolean = false
+            skipResidualCorrection: Boolean = false,
+            ghost: PinchGhostSnapshot? = null
         ) {
             settleJob?.cancel()
-            activeSettle = spec
+            clearGhost()
+            val reduced = latestReduceMotion
+            if (!reduced && ghost != null) {
+                ghostSnapshot = ghost
+                startedGhostId.intValue = -1
+            }
+            activeSettle = if (reduced) null else spec
             startedSettleId.intValue = -1
             settleJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 try {
@@ -535,7 +578,7 @@ private fun DayGrid(
                         grid.scrollToItem(scrollTarget.first, scrollTarget.second)
                         // 第 1 帧等待 Recomposition 切换到新列数；若旧列 remeasure 静默规范化改写了首行，在新列下立刻重设
                         withFrameNanos { }
-                        if (album.pinching || activeSettle?.id != spec.id) return@launch
+                        if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
                         if (
                             grid.firstVisibleItemIndex != scrollTarget.first ||
                             abs(grid.firstVisibleItemScrollOffset - scrollTarget.second) > 2
@@ -544,7 +587,7 @@ private fun DayGrid(
                         }
                         // 再等 1 帧确保新列 LazyGrid 已完成 Traversal 测量，避免读到上一帧旧布局
                         withFrameNanos { }
-                        if (album.pinching || activeSettle?.id != spec.id) return@launch
+                        if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
                         if (
                             skipResidualCorrection &&
                             (
@@ -554,7 +597,7 @@ private fun DayGrid(
                         ) {
                             grid.scrollToItem(scrollTarget.first, scrollTarget.second)
                             withFrameNanos { }
-                            if (album.pinching || activeSettle?.id != spec.id) return@launch
+                            if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
                         }
                         resolveHeadingHeightPx()
                         var adjusted = false
@@ -572,9 +615,9 @@ private fun DayGrid(
                         }
                         if (adjusted) {
                             withFrameNanos { }
-                            if (album.pinching || activeSettle?.id != spec.id) return@launch
+                            if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
                         }
-                        if (updateSticky && !album.pinching && activeSettle?.id == spec.id) {
+                        if (updateSticky && !album.pinching && (reduced || activeSettle?.id == spec.id)) {
                             val cur = stickyAnchor
                             if (cur != null && cur.id == anchorId) {
                                 stickyAnchor = cur.copy(
@@ -585,7 +628,22 @@ private fun DayGrid(
                             }
                         }
                     }
-                    if (album.pinching || activeSettle?.id != spec.id) return@launch
+                    if (reduced || album.pinching || activeSettle?.id != spec.id) return@launch
+                    // 新网格测量校正完毕后，同帧同步起跑旧帧淡出与新网格沉降，消除“残影先走、底层冻结”的两段感
+                    if (ghost != null && ghostSnapshot?.id == ghost.id) {
+                        ghostJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                            try {
+                                ghostProgress.snapTo(0f)
+                                startedGhostId.intValue = ghost.id
+                                ghostProgress.animateTo(1f, tween(ghost.durationMs, easing = FastOutSlowInEasing))
+                            } finally {
+                                if (ghostSnapshot?.id == ghost.id) {
+                                    ghostSnapshot = null
+                                    startedGhostId.intValue = -1
+                                }
+                            }
+                        }
+                    }
                     settleProgress.snapTo(0f)
                     startedSettleId.intValue = spec.id
                     settleProgress.animateTo(1f, tween(spec.durationMs, easing = FastOutSlowInEasing))
@@ -593,6 +651,10 @@ private fun DayGrid(
                     if (activeSettle?.id == spec.id) {
                         activeSettle = null
                         startedSettleId.intValue = -1
+                    }
+                    if (ghost != null && ghostSnapshot?.id == ghost.id && startedGhostId.intValue != ghost.id) {
+                        ghostSnapshot = null
+                        startedGhostId.intValue = -1
                     }
                     if (anchorGen != null && album.zoomAnchor?.generation == anchorGen) {
                         album.zoomAnchor = null
@@ -625,35 +687,40 @@ private fun DayGrid(
             val startA = if (layoutChanged || crossedCols) 0.86f else 1f
             val durationMs = if (crossedCols) settleDurationMs(fromD, toD) else 145
             val targetMetrics = computeGridMetrics(latestMaxWidth, toD, latestBaseCols)
-            val scrollTarget = computeScrollTargetForAnchor(
-                sections = latestSections,
-                grouped = latestGrouped,
-                isMosaic = latestIsMosaic,
-                flatMosaicCells = latestFlatMosaic,
-                groupedMosaicSections = latestGroupedMosaic,
-                baseCols = latestBaseCols,
-                targetId = anchor.id,
-                anchorY = anchor.targetY,
-                relativeY = anchor.relativeY,
-                tileHeight = targetMetrics.tileHeight,
-                gap = targetMetrics.gap,
-                dayHeadingPx = resolveHeadingHeightPx(),
-                density = latestDensityObj
-            )
+            val scrollTarget = if (anchor.pinTop) {
+                0 to 0
+            } else {
+                computeScrollTargetForAnchor(
+                    sections = latestSections,
+                    grouped = latestGrouped,
+                    isMosaic = latestIsMosaic,
+                    flatMosaicCells = latestFlatMosaic,
+                    groupedMosaicSections = latestGroupedMosaic,
+                    baseCols = latestBaseCols,
+                    targetId = anchor.id,
+                    anchorY = anchor.targetY,
+                    relativeY = anchor.relativeY,
+                    tileHeight = targetMetrics.tileHeight,
+                    gap = targetMetrics.gap,
+                    dayHeadingPx = resolveHeadingHeightPx(),
+                    density = latestDensityObj
+                )
+            }
             launchSettle(
                 spec = SettleSpec(
                     id = ++settleSeq.intValue,
                     startScale = startS,
                     startAlpha = startA,
-                    origin = TransformOrigin.Center,
+                    origin = if (anchor.pinTop) TransformOrigin(0.5f, 0f) else TransformOrigin.Center,
                     durationMs = durationMs
                 ),
                 scrollTarget = scrollTarget,
-                anchorId = anchor.id,
+                anchorId = if (anchor.pinTop) null else anchor.id,
                 anchorY = anchor.targetY,
                 anchorRelY = anchor.relativeY,
                 anchorGen = anchor.generation,
-                updateSticky = false
+                updateSticky = false,
+                skipResidualCorrection = anchor.pinTop
             )
         }
 
@@ -675,7 +742,12 @@ private fun DayGrid(
             userScrollEnabled = !album.pinching && !railState.dragging,
             modifier = Modifier
                 .fillMaxSize()
-                .onGloballyPositioned { gridTop = it.positionInRoot().y }
+                .onGloballyPositioned {
+                    val rootPos = it.positionInRoot()
+                    gridTop = rootPos.y
+                    album.gridRootLeftPx = rootPos.x - album.timelineTranslationX
+                    album.gridRootTopPx = rootPos.y
+                }
                 .photoSweep(grid, effectivePad, state.shots, selectionMode, selectedIds, onSelectionChange)
                 .pointerInput(album, grid) {
                     val reanchorRadiusPx = 56.dp.toPx()
@@ -938,12 +1010,15 @@ private fun DayGrid(
                                         }
                                         startAlpha = if (snapshot != null) 1f else 0.84f
                                         durationMs = settleDurationMs(oldDisplayD, newDisplayD)
-                                        settleOrigin = TransformOrigin(0.5f, initialOriginY)
+                                        settleOrigin = TransformOrigin(
+                                            (initialOriginX * 0.45f + 0.275f).coerceIn(0.22f, 0.78f),
+                                            initialOriginY
+                                        )
                                     } else {
                                         startScale = (finalVisualScale * (oldMetrics.tileHeight.value / newMetrics.tileHeight.value.coerceAtLeast(1f)))
-                                            .coerceIn(0.92f, 1.08f)
+                                            .coerceIn(0.94f, 1.06f)
                                         startAlpha = 1f
-                                        durationMs = 120
+                                        durationMs = 115
                                         settleOrigin = finalOrigin
                                     }
 
@@ -998,7 +1073,6 @@ private fun DayGrid(
                                     val gen = album.zoomAnchor?.generation
                                     if (gen != null) handledAnchorGen.intValue = gen
 
-                                    launchGhostFade(snapshot)
                                     launchSettle(
                                         spec = SettleSpec(
                                             id = ++settleSeq.intValue,
@@ -1013,7 +1087,8 @@ private fun DayGrid(
                                         anchorRelY = anchorRelY,
                                         anchorGen = gen,
                                         updateSticky = true,
-                                        skipResidualCorrection = returningToOrigin
+                                        skipResidualCorrection = returningToOrigin,
+                                        ghost = snapshot
                                     )
                                 } else {
                                     if (!reusedSticky) {
@@ -1113,7 +1188,15 @@ private fun DayGrid(
                     if (grouped) {
                         item(key = "day_${group.date}", span = { GridItemSpan(spanCols) }, contentType = "date") {
                             val all = selectionMode && group.shots.all { it.id in selectedIds }
-                            DayHeading(group, all) { onToggleSection(group.shots.mapTo(linkedSetOf()) { it.id }) }
+                            val focusDate = if (!selectionMode && !singleDay) group.date else null
+                            DayHeading(
+                                section = group,
+                                today = today,
+                                yesterday = yesterday,
+                                all = all,
+                                onOpenDay = focusDate?.let { d -> { album.focus(d) } },
+                                toggle = { onToggleSection(group.shots.mapTo(linkedSetOf()) { it.id }) }
+                            )
                         }
                     }
                     if (isMosaic) {
@@ -1215,10 +1298,10 @@ private fun pinchVisualScale(baseDensity: Float, liveDensity: Float): Float {
     val rawRatio = baseDensity / liveDensity.coerceAtLeast(1f)
     return if (rawRatio >= 1f) {
         val excess = rawRatio - 1f
-        1f + (excess / (1f + excess * 0.85f)).coerceAtMost(0.44f)
+        1f + (excess / (1f + excess * 0.62f)).coerceAtMost(0.46f)
     } else {
         val shrink = 1f - rawRatio
-        1f - (shrink / (1f + shrink * 2.55f)).coerceAtMost(0.22f)
+        1f - (shrink / (1f + shrink * 1.45f)).coerceAtMost(0.24f)
     }
 }
 
@@ -1438,24 +1521,58 @@ private fun tilePivot(grid: LazyGridState, shotId: Long, gridTop: Float, startPa
 }
 
 @Composable
-private fun DayHeading(section: PhotoDay, all: Boolean, toggle: () -> Unit) {
+private fun DayHeading(
+    section: PhotoDay,
+    today: LocalDate,
+    yesterday: LocalDate,
+    all: Boolean,
+    onOpenDay: (() -> Unit)?,
+    toggle: () -> Unit
+) {
     val date = section.date
     val title = when (date) {
         null -> "日期未知"
-        LocalDate.now() -> "今天"
-        LocalDate.now().minusDays(1) -> "昨天"
+        today -> "今天"
+        yesterday -> "昨天"
         else -> "${date.year}年${date.monthValue}月${date.dayOfMonth}日"
     }
     Row(
-        Modifier.fillMaxWidth().padding(start = 7.dp, end = 4.dp, top = 8.dp, bottom = 3.dp),
+        Modifier.fillMaxWidth().padding(start = 3.dp, end = 4.dp, top = 6.dp, bottom = 2.dp),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
     ) {
-        Text(
-            title, color = RollPalette.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold,
-            modifier = Modifier.weight(1f)
-        )
-        Text("${section.shots.size} 张", color = RollPalette.InkSecondary, fontSize = 12.sp)
+        val headerModifier = Modifier
+            .weight(1f)
+            .heightIn(min = 37.dp)
+            .clip(RoundedCornerShape(10.dp))
+            .then(
+                if (onOpenDay != null) {
+                    Modifier.clickable(role = Role.Button, onClick = onOpenDay)
+                } else {
+                    Modifier
+                }
+            )
+            .padding(horizontal = 4.dp, vertical = 4.dp)
+        Row(
+            modifier = headerModifier,
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(7.dp)
+        ) {
+            Row(
+                modifier = Modifier.weight(1f),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    title, color = RollPalette.Ink, fontSize = 16.sp, fontWeight = FontWeight.Bold,
+                    maxLines = 1
+                )
+                if (onOpenDay != null) {
+                    RollIcons.ChevronRight(color = RollPalette.InkMuted, size = 12.dp)
+                }
+            }
+            Text("${section.shots.size} 张", color = RollPalette.InkSecondary, fontSize = 12.sp)
+        }
         SelectGroup(if (date == null) "本组" else "当天", all, toggle)
     }
 }

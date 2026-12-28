@@ -5,40 +5,60 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts.PickVisualMedia
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.scaleIn
-import androidx.compose.animation.scaleOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.scrollBy
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawingPadding
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.runtime.withFrameNanos
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.ExperimentalComposeUiApi
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.semantics.clearAndSetSemantics
+import androidx.compose.ui.semantics.invisibleToUser
 import androidx.compose.ui.unit.dp
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.launch
 import studio.rollport.Phase
 import studio.rollport.RollActions
 import studio.rollport.RollState
+import studio.rollport.Shot
+import studio.rollport.photoDays
 import studio.rollport.photoMonths
 import java.time.YearMonth
 
 private enum class Page { CONNECT, GALLERY, CALENDAR, PHOTO }
+private enum class BasePage { CONNECT, GALLERY, CALENDAR }
 
+@OptIn(ExperimentalComposeUiApi::class)
 @Composable
 fun RollApp(state: RollState, actions: RollActions) {
     val mediaCache = remember { RollMediaCache() }
@@ -52,7 +72,17 @@ fun RollApp(state: RollState, actions: RollActions) {
     var showLocation by rememberSaveable { mutableStateOf(false) }
     var viewerPhotoId by remember { mutableStateOf<Long?>(null) }
     var viewerOpen by remember { mutableStateOf(false) }
-    var origin by remember { mutableStateOf(TransformOrigin.Center) }
+    var viewerMounted by remember { mutableStateOf(false) }
+    var viewerSession by remember { mutableIntStateOf(0) }
+    var viewerSourceRect by remember { mutableStateOf<Rect?>(null) }
+    val viewerProgress = remember { Animatable(0f) }
+    val viewerCoversGallery by remember {
+        derivedStateOf { viewerMounted && viewerProgress.value >= 0.999f }
+    }
+    val viewerScope = rememberCoroutineScope()
+    var viewerTransitionJob by remember { mutableStateOf<Job?>(null) }
+    val reduceMotion = rememberReduceMotion()
+    val latestReduceMotion by rememberUpdatedState(reduceMotion)
     val album = rememberAlbumNavigation(state.session)
     var calendarMonth by remember(state.session) { mutableStateOf<YearMonth?>(null) }
 
@@ -72,6 +102,12 @@ fun RollApp(state: RollState, actions: RollActions) {
         }
     }
     val gallery = if (visible === state.shots) state else state.copy(shots = visible)
+    // 大图完全遮挡相册时，避免底层同步运行第二条进度条/加载动画及高频字节重组
+    val galleryForUnderlay = if (viewerCoversGallery && (gallery.progress != null || gallery.message.isNotEmpty() || gallery.listing)) {
+        gallery.copy(progress = null, message = "", listing = false)
+    } else {
+        gallery
+    }
 
     LaunchedEffect(focus, visible.isEmpty(), state.listing, selectedMonth?.month, album.monthDetailOpen) {
         if (!state.listing && focus != null && visible.isEmpty()) album.leaveDay()
@@ -91,13 +127,85 @@ fun RollApp(state: RollState, actions: RollActions) {
         }
     }
 
+    fun openViewer(id: Long) {
+        viewerTransitionJob?.cancel()
+        val switchingPhoto = !viewerMounted || viewerPhotoId != id
+        if (switchingPhoto) {
+            viewerSession++
+        }
+        viewerPhotoId = id
+        viewerSourceRect = album.findTileBoundsInRoot(id)
+        viewerOpen = true
+        viewerMounted = true
+        viewerTransitionJob = viewerScope.launch {
+            if (switchingPhoto) {
+                viewerProgress.snapTo(0f)
+            }
+            if (latestReduceMotion) {
+                viewerProgress.snapTo(1f)
+            } else {
+                viewerProgress.animateTo(1f, tween(255, easing = FastOutSlowInEasing))
+            }
+        }
+    }
+
+    fun closeViewer() {
+        if (!viewerOpen && !viewerMounted) return
+        viewerTransitionJob?.cancel()
+        viewerOpen = false
+        val targetId = viewerPhotoId
+        viewerTransitionJob = viewerScope.launch {
+            if (targetId != null && !album.inMonthOverview) {
+                var rect = album.findTileBoundsInRoot(targetId)
+                val viewportH = album.grid.layoutInfo.viewportSize.height.toFloat()
+                val obscured = rect != null && viewportH > 0f && (
+                    rect.center.y < album.gridRootTopPx ||
+                        rect.center.y > album.gridRootTopPx + viewportH - 48f
+                    )
+                if (rect == null || obscured) {
+                    // AlbumTimeline 在 Period.DAY（含日历聚焦单日）下均渲染 DayHeading
+                    val grouped = album.period == Period.DAY
+                    val targetIndex = resolveGridItemIndex(visible, grouped, targetId)
+                    if (targetIndex >= 0) {
+                        album.grid.scrollToItem(targetIndex, 0)
+                        withFrameNanos { }
+                        val liveViewportH = album.grid.layoutInfo.viewportSize.height.toFloat()
+                        if (targetIndex > 0 && liveViewportH > 0f) {
+                            album.grid.scrollBy(-liveViewportH * 0.30f)
+                            withFrameNanos { }
+                        }
+                        rect = album.findTileBoundsInRoot(targetId)
+                    }
+                }
+                viewerSourceRect = rect
+            } else {
+                viewerSourceRect = null
+            }
+            if (latestReduceMotion) {
+                viewerProgress.snapTo(0f)
+            } else {
+                viewerProgress.animateTo(0f, tween(225, easing = FastOutSlowInEasing))
+            }
+            if (!viewerOpen) {
+                viewerMounted = false
+                viewerSourceRect = null
+            }
+        }
+    }
+
     // 切换会话或断开连接时自动复位子界面与选择态
-    LaunchedEffect(state.session, state.phase) {
-        if (state.phase != Phase.READY) {
+    LaunchedEffect(state.session, state.phase, album.calendarOpen) {
+        if (state.phase != Phase.READY || album.calendarOpen) {
+            viewerTransitionJob?.cancel()
             viewerOpen = false
-            viewerPhotoId = null
-            selectionMode = false
-            selectedIds = emptySet()
+            viewerMounted = false
+            viewerSourceRect = null
+            viewerProgress.snapTo(0f)
+            if (state.phase != Phase.READY) {
+                viewerPhotoId = null
+                selectionMode = false
+                selectedIds = emptySet()
+            }
         }
     }
 
@@ -105,8 +213,12 @@ fun RollApp(state: RollState, actions: RollActions) {
     LaunchedEffect(visible, viewerPhotoId) {
         val openId = viewerPhotoId
         if (openId != null && visible.none { it.id == openId }) {
+            viewerTransitionJob?.cancel()
             viewerOpen = false
+            viewerMounted = false
             viewerPhotoId = null
+            viewerSourceRect = null
+            viewerProgress.snapTo(0f)
         }
     }
 
@@ -116,7 +228,7 @@ fun RollApp(state: RollState, actions: RollActions) {
     ) {
         when {
             showDiagnostics -> showDiagnostics = false
-            viewerOpen -> viewerOpen = false
+            viewerOpen -> closeViewer()
             selectionMode -> {
                 selectionMode = false
                 selectedIds = emptySet()
@@ -126,6 +238,7 @@ fun RollApp(state: RollState, actions: RollActions) {
         }
     }
 
+    CompositionLocalProvider(LocalReduceMotion provides reduceMotion) {
     RollTheme {
         Box(
             modifier = Modifier
@@ -143,6 +256,11 @@ fun RollApp(state: RollState, actions: RollActions) {
                 viewerOpen -> Page.PHOTO
                 album.calendarOpen -> Page.CALENDAR
                 else -> Page.GALLERY
+            }
+            val basePage = when {
+                state.phase != Phase.READY -> BasePage.CONNECT
+                album.calendarOpen -> BasePage.CALENDAR
+                else -> BasePage.GALLERY
             }
             LaunchedEffect(state.session, page, editor == null) {
                 snapshotFlow {
@@ -162,37 +280,37 @@ fun RollApp(state: RollState, actions: RollActions) {
                 }
             }
             AnimatedContent(
-                targetState = page,
+                targetState = basePage,
+                modifier = if (basePage == BasePage.GALLERY && viewerMounted) {
+                    Modifier.clearAndSetSemantics { invisibleToUser() }
+                } else {
+                    Modifier
+                },
                 transitionSpec = {
-                    when {
-                        targetState == Page.CALENDAR || initialState == Page.CALENDAR -> {
-                            val entering = targetState == Page.CALENDAR
-                            (scaleIn(tween(215), initialScale = if (entering) 0.955f else 1.035f) +
-                                fadeIn(tween(155, 20))).togetherWith(fadeOut(tween(120)))
+                    if (reduceMotion) {
+                        fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                    } else {
+                        when {
+                            targetState == BasePage.CALENDAR || initialState == BasePage.CALENDAR -> {
+                                val entering = targetState == BasePage.CALENDAR
+                                (scaleIn(tween(215), initialScale = if (entering) 0.955f else 1.035f) +
+                                    fadeIn(tween(155, 20))).togetherWith(fadeOut(tween(120)))
+                            }
+                            else ->
+                                (slideInVertically(tween(255)) { it / 22 } + fadeIn(tween(185, 40)))
+                                    .togetherWith(fadeOut(tween(135)))
                         }
-                        targetState == Page.PHOTO ->
-                            (scaleIn(tween(275), initialScale = 0.67f, transformOrigin = origin) + fadeIn(tween(155)))
-                                .togetherWith(fadeOut(tween(160)) + scaleOut(tween(245), targetScale = 1.04f))
-                        initialState == Page.PHOTO ->
-                            (fadeIn(tween(180)) + scaleIn(tween(220), initialScale = 1.035f))
-                                .togetherWith(
-                                    fadeOut(tween(165)) +
-                                        scaleOut(tween(205), targetScale = 0.72f, transformOrigin = origin)
-                                )
-                        else ->
-                            (slideInVertically(tween(255)) { it / 22 } + fadeIn(tween(185, 40)))
-                                .togetherWith(fadeOut(tween(135)))
                     }
                 },
                 label = "album navigation"
             ) { screen ->
                 when (screen) {
-                    Page.CONNECT -> ConnectScreen(
+                    BasePage.CONNECT -> ConnectScreen(
                         state = state, actions = actions,
                         onLocation = { showLocation = true },
                         onOpenDiagnostics = { showDiagnostics = true }
                     )
-                    Page.CALENDAR -> {
+                    BasePage.CALENDAR -> {
                         val covers by actions.dayCovers.collectAsState()
                         AlbumCalendar(
                             state, mediaCache, actions, album.calendarStart, album::focus,
@@ -209,18 +327,7 @@ fun RollApp(state: RollState, actions: RollActions) {
                             layout = album.layout
                         )
                     }
-                    Page.PHOTO -> viewerPhotoId?.let { id ->
-                        PhotoViewerScreen(
-                            state = gallery, actions = actions, cache = mediaCache,
-                            initialPhotoId = id,
-                            onCurrentPhotoChanged = { viewerPhotoId = it },
-                            onFrame = { shot, preview, format ->
-                                editor = FrameInput.Camera(listOf(shot), format, preview)
-                            },
-                            onBack = { viewerOpen = false }
-                        )
-                    }
-                    Page.GALLERY -> if (state.phase == Phase.READY) GalleryScreen(
+                    BasePage.GALLERY -> if (state.phase == Phase.READY) GalleryScreen(
                         album = album, months = months, onLocation = { showLocation = true },
                         onLocalFrame = { picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) },
                         onFrame = { photos, format ->
@@ -228,7 +335,7 @@ fun RollApp(state: RollState, actions: RollActions) {
                                 photos, format, mediaCache.getPreview(state.session, photos.first())
                             )
                         },
-                        state = gallery,
+                        state = galleryForUnderlay,
                         actions = actions,
                         cache = mediaCache,
                         selectionMode = selectionMode,
@@ -262,24 +369,61 @@ fun RollApp(state: RollState, actions: RollActions) {
                                 allIds
                             }
                         },
-                        onOpenPhoto = { id, pivot ->
-                            origin = pivot
-                            viewerPhotoId = id
-                            viewerOpen = true
+                        onOpenPhoto = { id, _ ->
+                            openViewer(id)
                         },
-                        onOpenDiagnostics = { showDiagnostics = true }
+                        onOpenDiagnostics = { showDiagnostics = true },
+                        modifier = Modifier
+                            .drawWithContent {
+                                // 大图完全盖住后直接跳过底层相册绘制，保留布局与返回定位且无离屏半透明合成
+                                if (viewerProgress.value < 0.999f) drawContent()
+                            }
+                            .graphicsLayer {
+                                val p = viewerProgress.value
+                                if (p > 0.001f && p < 0.999f && !reduceMotion) {
+                                    val s = 1f - 0.024f * p
+                                    scaleX = s
+                                    scaleY = s
+                                }
+                            }
                     )
                 }
             }
 
-            if (page == Page.GALLERY) {
+            if (basePage == BasePage.GALLERY && viewerMounted) {
+                viewerPhotoId?.let { id ->
+                    key(viewerSession) {
+                        PhotoViewerScreen(
+                            state = gallery,
+                            actions = actions,
+                            cache = mediaCache,
+                            initialPhotoId = id,
+                            onCurrentPhotoChanged = { if (viewerOpen) viewerPhotoId = it },
+                            onFrame = { shot, preview, format ->
+                                editor = FrameInput.Camera(listOf(shot), format, preview)
+                            },
+                            onBack = { closeViewer() },
+                            interactive = viewerOpen,
+                            transitionProgress = { viewerProgress.value },
+                            sourceRectInRoot = { viewerSourceRect },
+                            sourceCornerDp = { album.lastTileCornerDp }
+                        )
+                    }
+                }
+            }
+
+            if (page == Page.GALLERY && !viewerMounted) {
                 SaveNotice(state.message, Modifier.align(Alignment.BottomCenter).padding(bottom = landscapeNoticePad))
             }
             AnimatedContent(
                 targetState = editor,
                 transitionSpec = {
-                    (fadeIn(tween(170)) + slideInVertically(tween(255)) { it / 10 })
-                        .togetherWith(fadeOut(tween(160)))
+                    if (reduceMotion) {
+                        fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                    } else {
+                        (fadeIn(tween(170)) + slideInVertically(tween(255)) { it / 10 })
+                            .togetherWith(fadeOut(tween(160)))
+                    }
                 }, modifier = Modifier.fillMaxSize(), label = "frame editor"
             ) { input ->
                 if (input != null) FrameEditor(input, actions, onBack = { editor = null })
@@ -296,4 +440,15 @@ fun RollApp(state: RollState, actions: RollActions) {
             }
         }
     }
+    }
+}
+
+private fun resolveGridItemIndex(shots: List<Shot>, grouped: Boolean, shotId: Long): Int {
+    if (!grouped) return shots.indexOfFirst { it.id == shotId }
+    val days = photoDays(shots, headings = true)
+    for (day in days) {
+        val local = day.shots.indexOfFirst { it.id == shotId }
+        if (local >= 0) return day.index + 1 + local
+    }
+    return -1
 }

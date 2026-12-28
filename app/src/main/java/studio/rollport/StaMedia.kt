@@ -141,10 +141,10 @@ internal suspend fun readMissingPreview(
     return true
 }
 
-/** Read only the Exif APP1 payload. A partial file may end inside APP1, after the root IFD. */
-internal fun jpegTiff(header: ByteArray): ByteArray {
+/** The APP1 length is available even when the catalogue only read the first 4 KiB. */
+internal fun jpegTiffRange(header: ByteArray): IntRange? {
     fun byte(at: Int) = header[at].toInt() and 255
-    if (header.size < 4 || byte(0) != 0xff || byte(1) != 0xd8) return byteArrayOf()
+    if (header.size < 4 || byte(0) != 0xff || byte(1) != 0xd8) return null
     var i = 2
     while (i < header.size && byte(i) == 0xff) {
         while (i < header.size && byte(i) == 0xff) i++
@@ -159,11 +159,18 @@ internal fun jpegTiff(header: ByteArray): ByteArray {
                 if (marker == 0xe1 && end - i >= 8 &&
                     byte(i + 2) == 69 && byte(i + 3) == 120 && byte(i + 4) == 105 &&
                     byte(i + 5) == 102 && byte(i + 6) == 0 && byte(i + 7) == 0) {
-                    return header.copyOfRange(i + 8, end)
+                    if (length > Int.MAX_VALUE - i) return null
+                    return i + 8 until i + length
                 }
                 i = end
             }
         }
     }
-    return byteArrayOf()
+    return null
+}
+
+/** Read only the Exif APP1 payload. A partial file may end inside APP1, after the root IFD. */
+internal fun jpegTiff(header: ByteArray): ByteArray {
+    val range = jpegTiffRange(header) ?: return byteArrayOf()
+    return header.copyOfRange(range.first, minOf(range.last + 1, header.size))
 }

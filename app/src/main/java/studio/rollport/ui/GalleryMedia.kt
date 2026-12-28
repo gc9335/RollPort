@@ -16,10 +16,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
@@ -27,10 +25,9 @@ import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
+import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.graphics.lerp as lerpColor
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.role
@@ -42,12 +39,10 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlinx.coroutines.isActive
 import studio.rollport.RollActions
 import studio.rollport.Shot
 import java.time.LocalDate
-import java.util.WeakHashMap
-import kotlin.math.abs
-import kotlin.math.roundToInt
 
 /** Month covers share the on-demand thumbnail cache with the day grid. */
 @Composable
@@ -61,39 +56,100 @@ internal fun Thumbnail(
     localOnly: Boolean = false
 ) {
     val photo = shot.cover
-    val hit = remember(session, photo, dense) { cache.getThumb(session, shot, dense) }
-    if (hit != null) {
-        // Fast path for recycled cells. No scope, transition, placeholder or extra GPU layer.
-        TileImage(hit, photo.name, modifier)
-        return
+    val latestShot by rememberUpdatedState(shot)
+    val reduceMotion = LocalReduceMotion.current
+
+    val cacheFull = cache.getThumb(session, shot, dense = false)
+    val cacheCompact = if (cacheFull == null) cache.getThumb(session, shot, dense = true) else null
+    val knownFullHolder = remember(session, photo) { arrayOfNulls<Bitmap>(1) }
+    if (cacheFull != null) {
+        knownFullHolder[0] = cacheFull
     }
-    var thumbnail by remember(session, photo) { mutableStateOf(cache.getThumb(session, shot, dense = true)) }
-    var loading by remember(session, photo) { mutableStateOf(thumbnail == null) }
-    var reveal by remember(session, photo, dense) { mutableStateOf<Animatable<Float, *>?>(null) }
-    LaunchedEffect(session, photo, dense, localOnly) {
-        val start = android.os.SystemClock.uptimeMillis()
-        try {
-            val image = actions.thumb(shot, dense, localOnly) { compact ->
-                thumbnail = compact
-            } ?: return@LaunchedEffect
-            cache.putThumb(session, shot, image, dense)
-            val animate = thumbnail == null && android.os.SystemClock.uptimeMillis() - start > 90
-            if (animate) reveal = Animatable(0.62f)
-            thumbnail = image
-            reveal?.let { it.animateTo(1f, tween(105)) }
-        } finally {
-            reveal = null
-            loading = false
+    val knownFull = cacheFull ?: knownFullHolder[0]?.takeUnless { it.isRecycled }
+
+    var displayed by remember(session, photo) { mutableStateOf(knownFull ?: cacheCompact) }
+    var displayedFull by remember(session, photo) { mutableStateOf(knownFull != null) }
+    var loadedOnce by remember(session, photo) { mutableStateOf(knownFull != null || cacheCompact != null) }
+    var failedEmpty by remember(session, photo) { mutableStateOf(false) }
+    var reveal by remember(session, photo) { mutableStateOf<Animatable<Float, *>?>(null) }
+
+    val activeBitmap = knownFull ?: displayed?.takeUnless { it.isRecycled } ?: cacheCompact
+    val hasFull = knownFull != null || displayedFull
+    val needsLoad = activeBitmap == null || (!dense && !hasFull)
+
+    if (needsLoad || reveal != null) {
+        LaunchedEffect(session, photo, dense, localOnly) {
+            if (!needsLoad) return@LaunchedEffect
+            val freshHit = cache.getThumb(session, latestShot, dense)
+            if (freshHit != null && !freshHit.isRecycled) {
+                if (!dense || !displayedFull) {
+                    if (!dense) knownFullHolder[0] = freshHit
+                    displayed = freshHit
+                    if (!dense) displayedFull = true
+                    loadedOnce = true
+                    failedEmpty = false
+                }
+                return@LaunchedEffect
+            }
+
+            val start = android.os.SystemClock.uptimeMillis()
+            var completedNormally = false
+            try {
+                val image = actions.thumb(latestShot, dense, localOnly) { compact ->
+                    // 仅在协程活跃、仍为当前 Photo 且尚未显示/缓存任何图时临时展示，防止好图被低清或旧回调覆写
+                    if (
+                        coroutineContext.isActive &&
+                        latestShot.cover == photo &&
+                        !compact.isRecycled &&
+                        displayed == null &&
+                        !displayedFull &&
+                        knownFullHolder[0] == null &&
+                        cache.getThumb(session, latestShot, dense = true) == null
+                    ) {
+                        displayed = compact
+                        loadedOnce = true
+                        failedEmpty = false
+                    }
+                }
+                completedNormally = true
+                if (image != null && !image.isRecycled && latestShot.cover == photo) {
+                    cache.putThumb(session, latestShot, image, dense)
+                    if (!dense || !displayedFull) {
+                        val shouldFade = !loadedOnce &&
+                            !reduceMotion &&
+                            displayed == null &&
+                            knownFullHolder[0] == null &&
+                            android.os.SystemClock.uptimeMillis() - start > 90
+                        if (shouldFade) reveal = Animatable(0.78f)
+                        if (!dense) knownFullHolder[0] = image
+                        displayed = image
+                        if (!dense) displayedFull = true
+                        loadedOnce = true
+                        failedEmpty = false
+                        reveal?.animateTo(1f, tween(90))
+                    }
+                }
+            } finally {
+                reveal = null
+                if (
+                    completedNormally &&
+                    displayed == null &&
+                    knownFullHolder[0] == null &&
+                    cache.getThumb(session, latestShot, dense = true) == null &&
+                    !localOnly
+                ) {
+                    failedEmpty = true
+                }
+            }
         }
     }
 
-    val bitmap = thumbnail
-    if (bitmap != null) {
+    if (activeBitmap != null) {
         val fade = reveal
-        TileImage(bitmap, photo.name, if (fade == null) modifier else modifier.graphicsLayer { alpha = fade.value })
+        TileImage(activeBitmap, photo.name, if (fade == null) modifier else modifier.graphicsLayer { alpha = fade.value })
     } else {
         Box(modifier.background(RollPalette.SurfaceSubtle), contentAlignment = Alignment.Center) {
-            if (!loading && !localOnly) Text(
+            if (failedEmpty && !localOnly) Text(
                 photo.name, Modifier.padding(5.dp), color = RollPalette.InkSecondary,
                 fontSize = 10.sp, maxLines = 2, overflow = TextOverflow.Ellipsis
             )
@@ -101,188 +157,37 @@ internal fun Thumbnail(
     }
 }
 
-internal data class TileBackdrop(
-    val start: Color,
-    val end: Color,
-    val horizontal: Boolean
-)
-
-private val DefaultTileBackdrop = TileBackdrop(
-    start = Color(0xFFF3F0E9),
-    end = Color(0xFFEBE6DC),
-    horizontal = true
-)
-private val TileFrameOutline = Color(0x2C1A1A18)
-private val TileFrameSoftShadow = Color(0x161A1A18)
-private val BackdropCache = WeakHashMap<Bitmap, TileBackdrop>()
-
 /**
- * 极速 6 点边缘取色并与暖纸底色柔和融合（WeakHashMap 随 Bitmap 生命周期缓存），
- * 零模糊、零大对象分配、不读文件，让竖拍与横拍边缘自然延展而非粗暴留黑白块。
+ * 统一的中心等比满铺裁切绘制核心（全部/按日网格、拼图墙、月份封面、日历扇面/底部与捏合残影共用）：
+ * 直接按已校正 EXIF 方向的 Bitmap 实际尺寸中心等比裁切铺满目标矩形，无内衬留白或边框、无变形、不新建裁切 Bitmap。
  */
-internal fun sampleTileBackdrop(bitmap: Bitmap): TileBackdrop {
-    synchronized(BackdropCache) {
-        BackdropCache[bitmap]?.let { return it }
-    }
-    if (bitmap.isRecycled || bitmap.width <= 0 || bitmap.height <= 0) return DefaultTileBackdrop
-    if (bitmap.config == Bitmap.Config.HARDWARE) return DefaultTileBackdrop
-
-    val w = bitmap.width
-    val h = bitmap.height
-    val portrait = h > w
-
-    fun sampleAverage(xs: IntArray, ys: IntArray): Color {
-        var r = 0L
-        var g = 0L
-        var b = 0L
-        val n = xs.size.coerceAtMost(ys.size).coerceAtLeast(1)
-        for (i in 0 until n) {
-            val px = bitmap.getPixel(xs[i].coerceIn(0, w - 1), ys[i].coerceIn(0, h - 1))
-            r += (px shr 16) and 0xFF
-            g += (px shr 8) and 0xFF
-            b += px and 0xFF
-        }
-        val raw = Color((r / n).toInt(), (g / n).toInt(), (b / n).toInt())
-        val luma = 0.299f * raw.red + 0.587f * raw.green + 0.114f * raw.blue
-        val blend = if (luma < 0.24f) 0.20f else 0.30f
-        return lerpColor(RollPalette.SurfaceSubtle, raw, blend)
-    }
-
-    val sampled = runCatching {
-        if (portrait) {
-            val xLeft = (w * 0.10f).roundToInt()
-            val xRight = (w * 0.90f).roundToInt()
-            val ys = intArrayOf((h * 0.22f).roundToInt(), h / 2, (h * 0.78f).roundToInt())
-            TileBackdrop(
-                start = sampleAverage(intArrayOf(xLeft, xLeft, xLeft), ys),
-                end = sampleAverage(intArrayOf(xRight, xRight, xRight), ys),
-                horizontal = true
-            )
-        } else {
-            val yTop = (h * 0.10f).roundToInt()
-            val yBottom = (h * 0.90f).roundToInt()
-            val xs = intArrayOf((w * 0.22f).roundToInt(), w / 2, (w * 0.78f).roundToInt())
-            TileBackdrop(
-                start = sampleAverage(xs, intArrayOf(yTop, yTop, yTop)),
-                end = sampleAverage(xs, intArrayOf(yBottom, yBottom, yBottom)),
-                horizontal = false
-            )
-        }
-    }.getOrDefault(DefaultTileBackdrop)
-
-    synchronized(BackdropCache) {
-        BackdropCache[bitmap] = sampled
-    }
-    return sampled
-}
-
-/**
- * 统一的原比例缩略图绘制核心（网格、拼图墙、日历底部/展开、月份封面与跨列捏合残影共用）：
- * 始终以 EXIF 校正后的 Bitmap 实际宽高比居中完整呈现，绝不裁剪拉伸；
- * 与外框比例不同时使用同图柔和暖纸渐变延展底色 + 清晰相纸轮廓线。
- */
-internal fun DrawScope.drawFittedPhotoTile(
+internal fun DrawScope.drawCroppedPhotoTile(
     image: ImageBitmap,
-    backdrop: TileBackdrop,
     left: Float,
     top: Float,
     width: Float,
     height: Float,
-    outerCornerPx: Float,
-    clipPath: Path,
-    outerClipPath: Path = clipPath
+    outerCornerPx: Float = 0f,
+    outerClipPath: Path? = null
 ) {
-    if (width <= 1f || height <= 1f || image.width <= 0 || image.height <= 0) return
+    if (width <= 0f || height <= 0f || image.width <= 0 || image.height <= 0) return
+    val dst = coverFloatBounds(left, top, width, height)
+    if (dst.width <= 0 || dst.height <= 0) return
+    val src = computeCenterCropSource(image.width, image.height, dst.width.toFloat(), dst.height.toFloat())
+    if (src.width <= 0 || src.height <= 0) return
 
-    val imgRatio = image.width.toFloat() / image.height.toFloat()
-    val boxRatio = width / height
-    val showMat = abs(imgRatio / boxRatio - 1f) >= 0.04f
-
-    fun drawBody() {
-        val bgBrush = if (backdrop.horizontal) {
-            Brush.horizontalGradient(
-                colors = listOf(backdrop.start, lerpColor(backdrop.start, backdrop.end, 0.5f), backdrop.end),
-                startX = left,
-                endX = left + width
-            )
-        } else {
-            Brush.verticalGradient(
-                colors = listOf(backdrop.start, lerpColor(backdrop.start, backdrop.end, 0.5f), backdrop.end),
-                startY = top,
-                endY = top + height
-            )
-        }
-        drawRect(brush = bgBrush, topLeft = Offset(left, top), size = Size(width, height))
-
-        val minDim = minOf(width, height)
-        val inset = if (showMat) (minDim * 0.042f).coerceIn(1.dp.toPx(), 4.dp.toPx()) else 0f
-        val availW = (width - inset * 2f).coerceAtLeast(1f)
-        val availH = (height - inset * 2f).coerceAtLeast(1f)
-        val innerW: Float
-        val innerH: Float
-        if (imgRatio > availW / availH) {
-            innerW = availW
-            innerH = (availW / imgRatio).coerceAtLeast(1f)
-        } else {
-            innerH = availH
-            innerW = (availH * imgRatio).coerceAtLeast(1f)
-        }
-        val innerLeft = left + (width - innerW) / 2f
-        val innerTop = top + (height - innerH) / 2f
-        val dstOffset = IntOffset(innerLeft.roundToInt(), innerTop.roundToInt())
-        val dstSize = IntSize(innerW.roundToInt().coerceAtLeast(1), innerH.roundToInt().coerceAtLeast(1))
-
-        if (!showMat) {
-            drawImage(
-                image = image,
-                dstOffset = dstOffset,
-                dstSize = dstSize,
-                filterQuality = FilterQuality.Low
-            )
-            return
-        }
-
-        val innerCorner = if (outerCornerPx > 0.5f) {
-            (outerCornerPx * 0.55f).coerceIn(1.5.dp.toPx(), 5.dp.toPx())
-        } else {
-            (minDim * 0.032f).coerceIn(1.5.dp.toPx(), 4.dp.toPx())
-        }
-        val innerRadius = CornerRadius(innerCorner, innerCorner)
-
-        // 柔和底衬微影，让完整相纸前景与淡彩底色自然分离
-        drawRoundRect(
-            color = TileFrameSoftShadow,
-            topLeft = Offset(innerLeft, innerTop + 0.8.dp.toPx()),
-            size = Size(innerW, innerH),
-            cornerRadius = innerRadius
-        )
-
-        clipPath.rewind()
-        clipPath.addRoundRect(
-            RoundRect(
-                rect = Rect(innerLeft, innerTop, innerLeft + innerW, innerTop + innerH),
-                cornerRadius = innerRadius
-            )
-        )
-        clipPath(clipPath) {
-            drawImage(
-                image = image,
-                dstOffset = dstOffset,
-                dstSize = dstSize,
-                filterQuality = FilterQuality.Low
-            )
-        }
-
-        drawRoundRect(
-            color = TileFrameOutline,
-            topLeft = Offset(innerLeft, innerTop),
-            size = Size(innerW, innerH),
-            cornerRadius = innerRadius,
-            style = Stroke(width = 0.65.dp.toPx())
+    val drawBlock: DrawScope.() -> Unit = {
+        drawImage(
+            image = image,
+            srcOffset = IntOffset(src.left, src.top),
+            srcSize = IntSize(src.width, src.height),
+            dstOffset = IntOffset(dst.left, dst.top),
+            dstSize = IntSize(dst.width, dst.height),
+            filterQuality = FilterQuality.Low
         )
     }
 
-    if (outerCornerPx > 0.5f) {
+    if (outerCornerPx > 0.5f && outerClipPath != null) {
         outerClipPath.rewind()
         outerClipPath.addRoundRect(
             RoundRect(
@@ -290,34 +195,27 @@ internal fun DrawScope.drawFittedPhotoTile(
                 cornerRadius = CornerRadius(outerCornerPx, outerCornerPx)
             )
         )
-        clipPath(outerClipPath) {
-            drawBody()
-        }
+        clipPath(outerClipPath, block = drawBlock)
     } else {
-        drawBody()
+        clipRect(left = left, top = top, right = left + width, bottom = top + height, block = drawBlock)
     }
 }
 
 @Composable
 private fun TileImage(bitmap: Bitmap, name: String, modifier: Modifier) {
     val image = remember(bitmap) { bitmap.asImageBitmap() }
-    val backdrop = remember(bitmap) { sampleTileBackdrop(bitmap) }
-    val clipPath = remember { Path() }
     Canvas(
         modifier = modifier.semantics {
             contentDescription = name
             role = Role.Image
         }
     ) {
-        drawFittedPhotoTile(
+        drawCroppedPhotoTile(
             image = image,
-            backdrop = backdrop,
             left = 0f,
             top = 0f,
             width = size.width,
-            height = size.height,
-            outerCornerPx = 0f,
-            clipPath = clipPath
+            height = size.height
         )
     }
 }
@@ -343,9 +241,6 @@ internal fun PhotoGridTile(
             }
         )
     }
-    val inset = if (selectionMode) animateFloatAsState(
-        if (selected) 0.918f else 1f, spring(0.76f, 615f), label = "photo selection"
-    ) else null
     val pad = if (compact) 3.dp else 6.dp
     val sizedModifier = if (tileHeight != null) {
         modifier.fillMaxWidth().height(tileHeight)
@@ -357,8 +252,6 @@ internal fun PhotoGridTile(
             .graphicsLayer {
                 this.shape = shape
                 clip = true
-                scaleX = inset?.value ?: 1f
-                scaleY = scaleX
             }
             .then(if (selected) Modifier.border(2.dp, RollPalette.Accent, shape) else Modifier)
             .combinedClickable(onClick = onClick, onLongClick = onLongClick, role = Role.Button)
@@ -385,11 +278,20 @@ internal fun PhotoGridTile(
             )
         }
         if (selectionMode) {
+            val badgeScale = animateFloatAsState(
+                if (selected) 1.08f else 0.92f,
+                spring(0.62f, 560f),
+                label = "selection badge"
+            )
             Box(
                 Modifier
                     .align(Alignment.TopEnd)
                     .padding(pad)
                     .size(if (compact) 15.dp else 21.dp)
+                    .graphicsLayer {
+                        scaleX = badgeScale.value
+                        scaleY = badgeScale.value
+                    }
                     .clip(CircleShape)
                     .background(if (selected) RollPalette.Accent else Color(0x55FFFFFF))
                     .border(1.25.dp, Color.White, CircleShape),

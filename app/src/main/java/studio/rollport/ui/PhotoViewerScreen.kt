@@ -2,16 +2,19 @@ package studio.rollport.ui
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
 import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
 import androidx.compose.foundation.gestures.calculatePan
 import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectTapGestures
@@ -53,16 +56,30 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.positionInRoot
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -75,6 +92,11 @@ import studio.rollport.Preview
 import studio.rollport.RollActions
 import studio.rollport.RollState
 
+private class PageTransformSnapshot {
+    var scale: Float = 1f
+    var offset: Offset = Offset.Zero
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PhotoViewerScreen(
@@ -85,7 +107,11 @@ internal fun PhotoViewerScreen(
     onCurrentPhotoChanged: (Long) -> Unit,
     onBack: () -> Unit,
     onFrame: (Shot, Preview, DownloadFormat) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    interactive: Boolean = true,
+    transitionProgress: () -> Float = { 1f },
+    sourceRectInRoot: () -> Rect? = { null },
+    sourceCornerDp: () -> Dp = { 7.dp }
 ) {
     val photos = state.shots
     if (photos.isEmpty()) {
@@ -101,17 +127,41 @@ internal fun PhotoViewerScreen(
         pageCount = { photos.size }
     )
     val scope = rememberCoroutineScope()
+    val reduceMotion = LocalReduceMotion.current
+    var pageJumpJob by remember { mutableStateOf<Job?>(null) }
+    var pendingPage by remember { mutableStateOf<Int?>(null) }
+    val viewerRootHolder = remember { arrayOf(Offset.Zero) }
+    val frameRectHolder = remember { arrayOfNulls<Rect>(1) }
+    val currentTransform = remember { PageTransformSnapshot() }
+    val returnTransform = remember { PageTransformSnapshot() }
 
     val currentIndex = pagerState.currentPage.coerceIn(0, photos.lastIndex)
     val currentShot = photos[currentIndex]
     val currentPhoto = currentShot.cover
+
+    fun stepPage(delta: Int) {
+        val base = if (pageJumpJob?.isActive == true) (pendingPage ?: currentIndex) else currentIndex
+        val target = (base + delta).coerceIn(0, photos.lastIndex)
+        if (target == currentIndex && pageJumpJob?.isActive != true) return
+        pendingPage = target
+        pageJumpJob?.cancel()
+        pageJumpJob = scope.launch {
+            try {
+                if (reduceMotion) pagerState.scrollToPage(target)
+                else pagerState.animateScrollToPage(target)
+            } finally {
+                if (pendingPage == target) pendingPage = null
+            }
+        }
+    }
+
     var requested by remember(state.session) { mutableStateOf(DownloadFormat.JPG) }
     val format = when {
         currentShot.paired -> requested
         currentPhoto.raw -> DownloadFormat.BOTH
         else -> DownloadFormat.JPG
     }
-    val output = currentShot.files(format)
+    val output = remember(currentShot, format) { currentShot.files(format) }
 
     LaunchedEffect(currentShot.id) {
         onCurrentPhotoChanged(currentShot.id)
@@ -126,30 +176,109 @@ internal fun PhotoViewerScreen(
     var showInfo by remember(currentPhoto.id) { mutableStateOf(false) }
     if (showInfo) CaptureSheet(currentShot, info) { showInfo = false }
 
-    val isSaved = output.all { it.id in state.saved }
+    val isSaved = remember(output, state.saved) { output.all { it.id in state.saved } }
     val formatTag = remember(currentPhoto.name, currentPhoto.raw) { photoFormatTag(currentPhoto) }
     val previewBitmap = currentPreview?.bitmap
-    val swapSpecDimensions = previewBitmap != null &&
-        previewBitmap.width > 0 &&
-        previewBitmap.height > 0 &&
-        previewBitmap.width != previewBitmap.height &&
-        currentPhoto.width > 0 &&
-        currentPhoto.height > 0 &&
-        currentPhoto.width != currentPhoto.height &&
-        (previewBitmap.width > previewBitmap.height) != (currentPhoto.width > currentPhoto.height)
-    val displayPhoto = currentPhoto.copy(
-        width = if (swapSpecDimensions) currentPhoto.height else currentPhoto.width,
-        height = if (swapSpecDimensions) currentPhoto.width else currentPhoto.height,
-        size = output.sumOf { it.size }
-    )
-    val specLine = photoSpecLine(displayPhoto, info.taken)
+    val specLine = remember(currentPhoto, previewBitmap, output, info.taken) {
+        val swapSpecDimensions = previewBitmap != null &&
+            previewBitmap.width > 0 &&
+            previewBitmap.height > 0 &&
+            previewBitmap.width != previewBitmap.height &&
+            currentPhoto.width > 0 &&
+            currentPhoto.height > 0 &&
+            currentPhoto.width != currentPhoto.height &&
+            (previewBitmap.width > previewBitmap.height) != (currentPhoto.width > currentPhoto.height)
+        val displayPhoto = currentPhoto.copy(
+            width = if (swapSpecDimensions) currentPhoto.height else currentPhoto.width,
+            height = if (swapSpecDimensions) currentPhoto.width else currentPhoto.height,
+            size = output.sumOf { it.size }
+        )
+        photoSpecLine(displayPhoto, info.taken)
+    }
     val isDownloading = state.progress != null
+
+    // 仅在转场进行中（p < 1）且未开启系统减少动画时才挂载单一裁剪过渡层；静止看图零额外图层
+    val transitionActive by remember(reduceMotion) {
+        derivedStateOf { !reduceMotion && transitionProgress() < 0.999f }
+    }
+    // 关闭瞬间同步锁定当前放大倍率和偏移，避免首帧跳回 1×；完全展开后复位
+    var wasInteractive by remember { mutableStateOf(interactive) }
+    if (wasInteractive && !interactive) {
+        returnTransform.scale = currentTransform.scale
+        returnTransform.offset = currentTransform.offset
+    } else if (interactive && !transitionActive) {
+        returnTransform.scale = 1f
+        returnTransform.offset = Offset.Zero
+    }
+    wasInteractive = interactive
+    val heroBitmap = if (transitionActive) {
+        previewBitmap
+            ?: cache.getThumb(state.session, currentShot, dense = false)
+            ?: cache.getThumb(state.session, currentShot, dense = true)
+    } else {
+        null
+    }
+    val canDrawHeroOverlay = transitionActive &&
+        heroBitmap != null &&
+        heroBitmap.width > 0 &&
+        heroBitmap.height > 0 &&
+        sourceRectInRoot() != null
+
+    // 顶/底/侧栏使用小范围 ModulateAlpha（无离屏 FBO）：展开随进度细腻渐显、返回起手先淡出，且只依赖 p 保证中途打断连续
+    val chromeModifier = Modifier.graphicsLayer {
+        compositingStrategy = CompositingStrategy.ModulateAlpha
+        val p = transitionProgress().coerceIn(0f, 1f)
+        if (reduceMotion) {
+            alpha = p
+        } else {
+            val u = ((p - 0.34f) / 0.66f).coerceIn(0f, 1f)
+            alpha = u * u
+            translationY = (1f - u) * 14f
+        }
+    }
+    val heroFrameModifier = Modifier
+        .onGloballyPositioned { coords ->
+            val pos = coords.positionInRoot()
+            val sz = coords.size
+            if (sz.width > 0 && sz.height > 0) {
+                frameRectHolder[0] = Rect(pos.x, pos.y, pos.x + sz.width, pos.y + sz.height)
+            }
+        }
+        .drawWithContent {
+            val p = transitionProgress()
+            if (p >= 0.999f || (!canDrawHeroOverlay && (reduceMotion || p >= 0.12f))) {
+                drawContent()
+            }
+        }
 
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
-            .background(RollPalette.Paper)
+            .onGloballyPositioned { coords ->
+                viewerRootHolder[0] = coords.positionInRoot()
+            }
     ) {
+        // 位于内容后方的背景兄弟节点：在 drawBehind 直接画带 alpha 的实色（无全屏离屏合成），并拦截空白防点穿
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .drawBehind {
+                    val p = transitionProgress()
+                    val a = if (reduceMotion) p else (p / 0.65f).coerceIn(0f, 1f)
+                    if (a > 0.004f) {
+                        drawRect(RollPalette.Paper.copy(alpha = a))
+                    }
+                }
+                .pointerInput(Unit) {
+                    awaitEachGesture {
+                        awaitFirstDown(requireUnconsumed = false).consume()
+                        do {
+                            val event = awaitPointerEvent()
+                            event.changes.forEach { it.consume() }
+                        } while (event.changes.any { it.pressed })
+                    }
+                }
+        )
         val isLandscape = maxWidth > maxHeight && maxHeight < 500.dp
         val settledIndex = pagerState.settledPage.coerceIn(0, photos.lastIndex)
         val hasPrev = currentIndex > 0
@@ -171,23 +300,25 @@ internal fun PhotoViewerScreen(
             ) {
                 HorizontalPager(
                     state = pagerState,
-                    userScrollEnabled = !zoomedIn,
+                    userScrollEnabled = interactive && !zoomedIn,
                     key = { idx -> photos.getOrNull(idx)?.let { "${state.session}_${it.id}" } ?: "${state.session}_$idx" },
                     pageSpacing = 12.dp,
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
+                        .then(heroFrameModifier)
                 ) { pageIndex ->
                     val shot = photos.getOrNull(pageIndex) ?: return@HorizontalPager
                     val isCurrentPage = pageIndex == currentIndex
                     val shouldLoadPreview = pageIndex == settledIndex
                     ZoomablePhotoPage(
                         modifier = Modifier.graphicsLayer {
-                            val distance = abs(pagerState.currentPage - pageIndex + pagerState.currentPageOffsetFraction)
-                                .coerceAtMost(1f)
-                            scaleY = 1f - distance * 0.055f
-                            scaleX = scaleY
-                            alpha = 1f - distance * 0.24f
+                            if (!reduceMotion) {
+                                val distance = abs(pagerState.currentPage - pageIndex + pagerState.currentPageOffsetFraction)
+                                    .coerceAtMost(1f)
+                                scaleY = 1f - distance * 0.055f
+                                scaleX = scaleY
+                            }
                         },
                         session = state.session,
                         shot = shot,
@@ -199,6 +330,12 @@ internal fun PhotoViewerScreen(
                         onZoomChange = { zoom ->
                             if (isCurrentPage) zoomedIn = zoom
                         },
+                        onTransformChange = { s, off ->
+                            if (isCurrentPage) {
+                                currentTransform.scale = s
+                                currentTransform.offset = off
+                            }
+                        },
                         onResolved = { preview ->
                             if (isCurrentPage) currentPreview = preview
                         }
@@ -208,7 +345,8 @@ internal fun PhotoViewerScreen(
                 Column(
                     modifier = Modifier
                         .width(238.dp)
-                        .fillMaxHeight(),
+                        .fillMaxHeight()
+                        .then(chromeModifier),
                     verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(
@@ -297,9 +435,7 @@ internal fun PhotoViewerScreen(
                                 .clip(CircleShape)
                                 .alpha(if (hasPrev) 1f else 0.28f)
                                 .clickable(enabled = hasPrev, role = Role.Button) {
-                                    scope.launch {
-                                        pagerState.animateScrollToPage((currentIndex - 1).coerceAtLeast(0))
-                                    }
+                                    stepPage(-1)
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -329,9 +465,7 @@ internal fun PhotoViewerScreen(
                                 .clip(CircleShape)
                                 .alpha(if (hasNext) 1f else 0.28f)
                                 .clickable(enabled = hasNext, role = Role.Button) {
-                                    scope.launch {
-                                        pagerState.animateScrollToPage((currentIndex + 1).coerceAtMost(photos.lastIndex))
-                                    }
+                                    stepPage(1)
                                 },
                             contentAlignment = Alignment.Center
                         ) {
@@ -340,9 +474,7 @@ internal fun PhotoViewerScreen(
                     }
                 }
             }
-            return@BoxWithConstraints
-        }
-
+        } else {
         val horizontalPad = if (maxWidth < 380.dp) 16.dp else 20.dp
         val compactHeight = maxHeight < 700.dp
 
@@ -357,7 +489,8 @@ internal fun PhotoViewerScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(44.dp),
+                    .height(44.dp)
+                    .then(chromeModifier),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
@@ -419,23 +552,25 @@ internal fun PhotoViewerScreen(
             // 中央圆角大图画框：支持左右滑翻页 + 双指/双击缩放（仅当前停稳页拉取 preview，相邻页仅加载缩略图）
             HorizontalPager(
                 state = pagerState,
-                userScrollEnabled = !zoomedIn,
+                userScrollEnabled = interactive && !zoomedIn,
                 key = { idx -> photos.getOrNull(idx)?.let { "${state.session}_${it.id}" } ?: "${state.session}_$idx" },
                 pageSpacing = 14.dp,
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f)
+                    .then(heroFrameModifier)
             ) { pageIndex ->
                 val shot = photos.getOrNull(pageIndex) ?: return@HorizontalPager
                 val isCurrentPage = pageIndex == currentIndex
                 val shouldLoadPreview = pageIndex == settledIndex
                 ZoomablePhotoPage(
                     modifier = Modifier.graphicsLayer {
-                        val distance = abs(pagerState.currentPage - pageIndex + pagerState.currentPageOffsetFraction)
-                            .coerceAtMost(1f)
-                        scaleY = 1f - distance * 0.055f
-                        scaleX = scaleY
-                        alpha = 1f - distance * 0.24f
+                        if (!reduceMotion) {
+                            val distance = abs(pagerState.currentPage - pageIndex + pagerState.currentPageOffsetFraction)
+                                .coerceAtMost(1f)
+                            scaleY = 1f - distance * 0.055f
+                            scaleX = scaleY
+                        }
                     },
                     session = state.session,
                     shot = shot,
@@ -447,6 +582,12 @@ internal fun PhotoViewerScreen(
                     onZoomChange = { zoom ->
                         if (isCurrentPage) zoomedIn = zoom
                     },
+                    onTransformChange = { s, off ->
+                        if (isCurrentPage) {
+                            currentTransform.scale = s
+                            currentTransform.offset = off
+                        }
+                    },
                     onResolved = { preview ->
                         if (isCurrentPage) currentPreview = preview
                     }
@@ -455,82 +596,210 @@ internal fun PhotoViewerScreen(
 
             Spacer(modifier = Modifier.height(if (compactHeight) 14.dp else 20.dp))
 
-            CaptureSummary(info, specLine, onOpen = { showInfo = true })
-
-            Row(Modifier.padding(top = 11.dp), verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                AnimatedVisibility(currentShot.paired, enter = panelEnter, exit = panelExit) {
-                    FormatChoice(value = requested, onChange = { if (!isDownloading) requested = it })
-                }
-                FrameButton(enabled = currentPreview?.bitmap != null && !isDownloading) {
-                    currentPreview?.let { onFrame(currentShot, it, format) }
-                }
-            }
-            RollFeedback(
-                progress = state.progress,
-                message = state.message,
-                onCancel = actions::cancel,
-                belowPhoto = true
-            )
-
-            Spacer(modifier = Modifier.height(if (compactHeight) 14.dp else 20.dp))
-
-            // 底部三联操作：上一张 / 保存原图 / 下一张
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .then(chromeModifier),
+                horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .alpha(if (hasPrev) 1f else 0.28f)
-                        .clickable(enabled = hasPrev, role = Role.Button) {
-                            scope.launch {
-                                pagerState.animateScrollToPage((currentIndex - 1).coerceAtLeast(0))
-                            }
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    RollIcons.ChevronLeft(color = RollPalette.Ink, size = 22.dp)
-                }
+                CaptureSummary(info, specLine, onOpen = { showInfo = true })
 
-                RollPrimaryPillButton(
-                    text = saveLabel,
-                    onClick = { actions.save(listOf(currentShot.id), format) },
-                    enabled = !isDownloading,
-                    loading = isDownloading,
-                    containerColor = if (isSaved) RollPalette.Surface else RollPalette.Ink,
-                    contentColor = if (isSaved) RollPalette.Ink else RollPalette.OnDark,
-                    leadingIcon = {
-                        if (isSaved) {
-                            RollIcons.Check(color = RollPalette.Accent, size = 17.dp)
-                        } else {
-                            RollIcons.Download(color = RollPalette.OnDark, size = 17.dp)
-                        }
-                    },
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .padding(horizontal = 10.dp)
-                        .widthIn(min = 164.dp, max = 228.dp)
+                Row(Modifier.padding(top = 11.dp), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    AnimatedVisibility(currentShot.paired, enter = panelEnter, exit = panelExit) {
+                        FormatChoice(value = requested, onChange = { if (!isDownloading) requested = it })
+                    }
+                    FrameButton(enabled = currentPreview?.bitmap != null && !isDownloading) {
+                        currentPreview?.let { onFrame(currentShot, it, format) }
+                    }
+                }
+                RollFeedback(
+                    progress = state.progress,
+                    message = state.message,
+                    onCancel = actions::cancel,
+                    belowPhoto = true
                 )
 
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .alpha(if (hasNext) 1f else 0.28f)
-                        .clickable(enabled = hasNext, role = Role.Button) {
-                            scope.launch {
-                                pagerState.animateScrollToPage((currentIndex + 1).coerceAtMost(photos.lastIndex))
+                Spacer(modifier = Modifier.height(if (compactHeight) 14.dp else 20.dp))
+
+                // 底部三联操作：上一张 / 保存原图 / 下一张
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .alpha(if (hasPrev) 1f else 0.28f)
+                            .clickable(enabled = hasPrev, role = Role.Button) {
+                                stepPage(-1)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        RollIcons.ChevronLeft(color = RollPalette.Ink, size = 22.dp)
+                    }
+
+                    RollPrimaryPillButton(
+                        text = saveLabel,
+                        onClick = { actions.save(listOf(currentShot.id), format) },
+                        enabled = !isDownloading,
+                        loading = isDownloading,
+                        containerColor = if (isSaved) RollPalette.Surface else RollPalette.Ink,
+                        contentColor = if (isSaved) RollPalette.Ink else RollPalette.OnDark,
+                        leadingIcon = {
+                            if (isSaved) {
+                                RollIcons.Check(color = RollPalette.Accent, size = 17.dp)
+                            } else {
+                                RollIcons.Download(color = RollPalette.OnDark, size = 17.dp)
                             }
                         },
-                    contentAlignment = Alignment.Center
-                ) {
-                    RollIcons.ChevronRight(color = RollPalette.Ink, size = 22.dp)
+                        modifier = Modifier
+                            .weight(1f, fill = false)
+                            .padding(horizontal = 10.dp)
+                            .widthIn(min = 164.dp, max = 228.dp)
+                    )
+
+                    Box(
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .alpha(if (hasNext) 1f else 0.28f)
+                            .clickable(enabled = hasNext, role = Role.Button) {
+                                stepPage(1)
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        RollIcons.ChevronRight(color = RollPalette.Ink, size = 22.dp)
+                    }
                 }
             }
+        }
+        }
+
+        if (canDrawHeroOverlay && heroBitmap != null) {
+            HeroPhotoTransitionOverlay(
+                bitmap = heroBitmap,
+                progress = transitionProgress,
+                viewerRootInRoot = { viewerRootHolder[0] },
+                sourceRectInRoot = sourceRectInRoot,
+                frameRectInRoot = { frameRectHolder[0] },
+                sourceCornerDp = sourceCornerDp,
+                returnTransform = returnTransform,
+                modifier = Modifier.fillMaxSize()
+            )
+        }
+    }
+}
+
+/**
+ * 仅在展开/返回转场期间挂载的单层精确裁剪过渡：
+ * 在 p=0 严格贴合网格源矩形（与相册居中裁切满铺一致），在 p=1 严格对齐完整 Fit 原图（或放大态画框），
+ * 全程等比无拉伸、无旋转、零位图复制、无纸白边。
+ */
+@Composable
+private fun HeroPhotoTransitionOverlay(
+    bitmap: Bitmap,
+    progress: () -> Float,
+    viewerRootInRoot: () -> Offset,
+    sourceRectInRoot: () -> Rect?,
+    frameRectInRoot: () -> Rect?,
+    sourceCornerDp: () -> Dp,
+    returnTransform: PageTransformSnapshot,
+    modifier: Modifier = Modifier
+) {
+    val image = remember(bitmap) { bitmap.asImageBitmap() }
+    val clipShapePath = remember { Path() }
+    val density = LocalDensity.current
+    val dstCornerPx = with(density) { 18.dp.toPx() }
+    val srcCornerPx = with(density) { sourceCornerDp().toPx() }
+
+    Canvas(modifier = modifier) {
+        val p = progress().coerceIn(0f, 1f)
+        val srcRoot = sourceRectInRoot() ?: return@Canvas
+        val dstRoot = frameRectInRoot() ?: return@Canvas
+        if (srcRoot.width <= 1f || srcRoot.height <= 1f || dstRoot.width <= 1f || dstRoot.height <= 1f) return@Canvas
+        val bw = image.width.toFloat()
+        val bh = image.height.toFloat()
+        if (bw <= 0f || bh <= 0f) return@Canvas
+
+        val origin = viewerRootInRoot()
+        val src = srcRoot.translate(-origin.x, -origin.y)
+        val dst = dstRoot.translate(-origin.x, -origin.y)
+
+        // 1× 下大图真实 ContentScale.Fit 显示矩形
+        val aspect = bw / bh
+        val fitW: Float
+        val fitH: Float
+        if (dst.width / dst.height >= aspect) {
+            fitH = dst.height
+            fitW = fitH * aspect
+        } else {
+            fitW = dst.width
+            fitH = fitW / aspect
+        }
+        val fitRect = Rect(
+            left = dst.center.x - fitW / 2f,
+            top = dst.center.y - fitH / 2f,
+            right = dst.center.x + fitW / 2f,
+            bottom = dst.center.y + fitH / 2f
+        )
+
+        // p=0 处与相册居中 Cover 满铺一致的完整图像矩形
+        val coverScale0 = maxOf(src.width / bw, src.height / bh)
+        val imgW0 = bw * coverScale0
+        val imgH0 = bh * coverScale0
+        val imgAt0 = Rect(
+            left = src.center.x - imgW0 / 2f,
+            top = src.center.y - imgH0 / 2f,
+            right = src.center.x + imgW0 / 2f,
+            bottom = src.center.y + imgH0 / 2f
+        )
+
+        // p=1 处按当前是否放大分别对齐：1× 对齐完整 Fit，放大态对齐画框与当前缩放偏移
+        val retScale = returnTransform.scale.coerceAtLeast(1f)
+        val fromZoomed = retScale > 1.01f
+        val endClip = if (fromZoomed) dst else fitRect
+        val imgAt1 = if (fromZoomed) {
+            val imgW1 = fitW * retScale
+            val imgH1 = fitH * retScale
+            val cx1 = dst.center.x + returnTransform.offset.x
+            val cy1 = dst.center.y + returnTransform.offset.y
+            Rect(cx1 - imgW1 / 2f, cy1 - imgH1 / 2f, cx1 + imgW1 / 2f, cy1 + imgH1 / 2f)
+        } else {
+            fitRect
+        }
+
+        val clipLeft = src.left + (endClip.left - src.left) * p
+        val clipTop = src.top + (endClip.top - src.top) * p
+        val clipRight = src.right + (endClip.right - src.right) * p
+        val clipBottom = src.bottom + (endClip.bottom - src.bottom) * p
+        val cornerPx = srcCornerPx + (dstCornerPx - srcCornerPx) * p
+
+        val imgLeft = imgAt0.left + (imgAt1.left - imgAt0.left) * p
+        val imgTop = imgAt0.top + (imgAt1.top - imgAt0.top) * p
+        val imgRight = imgAt0.right + (imgAt1.right - imgAt0.right) * p
+        val imgBottom = imgAt0.bottom + (imgAt1.bottom - imgAt0.bottom) * p
+        val drawBounds = coverFloatBounds(imgLeft, imgTop, imgRight - imgLeft, imgBottom - imgTop)
+        if (drawBounds.width <= 0 || drawBounds.height <= 0) return@Canvas
+
+        clipShapePath.rewind()
+        clipShapePath.addRoundRect(
+            RoundRect(
+                rect = Rect(clipLeft, clipTop, clipRight, clipBottom),
+                cornerRadius = CornerRadius(cornerPx, cornerPx)
+            )
+        )
+        clipPath(clipShapePath) {
+            drawImage(
+                image = image,
+                srcOffset = IntOffset.Zero,
+                srcSize = IntSize(image.width, image.height),
+                dstOffset = IntOffset(drawBounds.left, drawBounds.top),
+                dstSize = IntSize(drawBounds.width, drawBounds.height),
+                filterQuality = FilterQuality.Low
+            )
         }
     }
 }
@@ -545,26 +814,42 @@ private fun ZoomablePhotoPage(
     loadThumb: suspend (Shot) -> Bitmap?,
     loadPreview: suspend (Shot) -> Preview,
     onZoomChange: (Boolean) -> Unit,
+    onTransformChange: (Float, Offset) -> Unit,
     onResolved: (Preview?) -> Unit,
     modifier: Modifier = Modifier
 ) {
     val photo = shot.cover
+    val reduceMotion = LocalReduceMotion.current
+    // 优先命中非紧凑高清缩略图缓存，避免 2/3 列相册点开大图首帧闪灰
     var thumbBitmap by remember(session, photo) {
-        mutableStateOf(cache.getThumb(session, shot, dense = true))
+        mutableStateOf(
+            cache.getThumb(session, shot, dense = false)
+                ?: cache.getThumb(session, shot, dense = true)
+        )
     }
     var loadingThumb by remember(session, photo) {
         mutableStateOf(thumbBitmap == null)
     }
+    val initialCachedPreview = remember(session, shot) { cache.getPreview(session, shot) }
     var previewState by remember(session, shot) {
-        mutableStateOf(cache.getPreview(session, shot))
+        mutableStateOf(initialCachedPreview)
     }
     var loadingPreview by remember(session, shot) {
         mutableStateOf(false)
     }
+    // 缩略图底层保持不透明，仅上层高清图短淡入，结束后卸载底层只画一张，杜绝双向 Crossfade 透白泛闪
+    val hdAlpha = remember(session, shot) { Animatable(if (initialCachedPreview?.bitmap != null) 1f else 0f) }
+    var keepUnderlayThumb by remember(session, shot) { mutableStateOf(initialCachedPreview?.bitmap == null) }
 
     var scale by remember(session, photo) { mutableFloatStateOf(1f) }
     var offset by remember(session, photo) { mutableStateOf(Offset.Zero) }
     var boxSize by remember { mutableStateOf(IntSize.Zero) }
+
+    fun updateTransform(nextScale: Float, nextOffset: Offset) {
+        scale = nextScale
+        offset = nextOffset
+        if (isCurrentPage) onTransformChange(nextScale, nextOffset)
+    }
 
     val zoomScope = rememberCoroutineScope()
     var zoomJob by remember { mutableStateOf<Job?>(null) }
@@ -573,11 +858,21 @@ private fun ZoomablePhotoPage(
         val startScale = scale
         val startOffset = offset
         val center = Offset(boxSize.width / 2f, boxSize.height / 2f)
-        val finish = clampOffset((center - tap) * (target - 1f), target, boxSize)
+        val finish = if (target <= 1.01f) {
+            Offset.Zero
+        } else {
+            clampOffset((center - tap) * (target - 1f), target, boxSize)
+        }
+        if (reduceMotion) {
+            updateTransform(target, finish)
+            return
+        }
         zoomJob = zoomScope.launch {
-            animate(0f, 1f, animationSpec = tween(235)) { fraction, _ ->
-                scale = startScale + (target - startScale) * fraction
-                offset = startOffset + (finish - startOffset) * fraction
+            animate(0f, 1f, animationSpec = tween(225)) { fraction, _ ->
+                updateTransform(
+                    startScale + (target - startScale) * fraction,
+                    startOffset + (finish - startOffset) * fraction
+                )
             }
         }
     }
@@ -589,6 +884,7 @@ private fun ZoomablePhotoPage(
             scale = 1f
             offset = Offset.Zero
         } else if (isCurrentPage) {
+            onTransformChange(scale, offset)
             onResolved(previewState)
         }
     }
@@ -640,10 +936,32 @@ private fun ZoomablePhotoPage(
         }
     }
 
-    val displayBitmap = previewState?.bitmap ?: thumbBitmap
+    val previewBitmap = previewState?.bitmap
+    LaunchedEffect(previewBitmap, reduceMotion) {
+        if (previewBitmap == null) return@LaunchedEffect
+        val baseThumb = thumbBitmap
+        val sameProportion = baseThumb != null &&
+            baseThumb !== previewBitmap &&
+            baseThumb.width > 0 && baseThumb.height > 0 &&
+            previewBitmap.width > 0 && previewBitmap.height > 0 &&
+            run {
+                val ta = baseThumb.width.toFloat() / baseThumb.height
+                val pa = previewBitmap.width.toFloat() / previewBitmap.height
+                abs(ta - pa) / maxOf(ta, pa, 0.01f) < 0.08f
+            }
+        if (keepUnderlayThumb && sameProportion && !reduceMotion && hdAlpha.value < 0.99f) {
+            hdAlpha.snapTo(0f)
+            hdAlpha.animateTo(1f, tween(115, easing = FastOutSlowInEasing))
+        } else {
+            hdAlpha.snapTo(1f)
+        }
+        keepUnderlayThumb = false
+    }
+
+    val displayBitmap = previewBitmap ?: thumbBitmap
     val previewBadge = when {
         displayBitmap == null -> ""
-        previewState?.bitmap == null -> "缩略图"
+        previewBitmap == null -> "缩略图"
         previewState?.isThumbnail == true -> "预览"
         else -> ""
     }
@@ -673,50 +991,72 @@ private fun ZoomablePhotoPage(
                         if (pointerCount >= 2) {
                             val zoomChange = event.calculateZoom()
                             val panChange = event.calculatePan()
-                            val newScale = (scale * zoomChange).coerceIn(1f, 4.5f)
-                            scale = newScale
-                            offset = if (newScale <= 1.02f) {
-                                Offset.Zero
+                            val centroid = event.calculateCentroid(useCurrent = true)
+                            val oldScale = scale
+                            val newScale = (oldScale * zoomChange).coerceIn(1f, 4.5f)
+                            if (newScale <= 1.01f) {
+                                updateTransform(1f, Offset.Zero)
                             } else {
-                                clampOffset(offset + panChange, newScale, boxSize)
+                                val ratio = newScale / oldScale
+                                val center = Offset(boxSize.width / 2f, boxSize.height / 2f)
+                                val focus = if (centroid != Offset.Unspecified) centroid - center else Offset.Zero
+                                val nextOffset = offset * ratio + focus * (1f - ratio) + panChange
+                                updateTransform(newScale, clampOffset(nextOffset, newScale, boxSize))
                             }
                             event.changes.forEach { it.consume() }
                         } else if (scale > 1.02f && pointerCount == 1) {
                             val panChange = event.calculatePan()
                             if (panChange != Offset.Zero) {
-                                offset = clampOffset(offset + panChange, scale, boxSize)
+                                updateTransform(scale, clampOffset(offset + panChange, scale, boxSize))
                                 event.changes.forEach { it.consume() }
                             }
                         }
                     } while (event.changes.any { it.pressed })
 
-                    if (scale < 1.03f) {
-                        scale = 1f
-                        offset = Offset.Zero
+                    if (scale in 1.001f..1.05f) {
+                        zoomTo(1f)
+                    } else if (scale <= 1.001f && offset != Offset.Zero) {
+                        updateTransform(1f, Offset.Zero)
                     }
                 }
             },
         contentAlignment = Alignment.Center
     ) {
         if (displayBitmap != null) {
-            Crossfade(
-                targetState = displayBitmap,
-                animationSpec = tween(165),
-                label = "preview resolution",
-                modifier = Modifier.fillMaxSize().graphicsLayer {
-                    scaleX = scale
-                    scaleY = scale
-                    translationX = offset.x
-                    translationY = offset.y
-                }
-            ) { bitmap ->
-                Box(Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer {
+                        scaleX = scale
+                        scaleY = scale
+                        translationX = offset.x
+                        translationY = offset.y
+                    },
+                contentAlignment = Alignment.Center
+            ) {
+                val underlay = if (previewBitmap == null || keepUnderlayThumb) thumbBitmap else null
+                if (underlay != null) {
                     Image(
-                        bitmap = remember(bitmap) { bitmap.asImageBitmap() },
+                        bitmap = remember(underlay) { underlay.asImageBitmap() },
+                        contentDescription = if (previewBitmap == null) photo.name else null,
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .aspectRatio(underlay.width.toFloat() / underlay.height.coerceAtLeast(1))
+                            .clip(frameShape)
+                    )
+                }
+                if (previewBitmap != null) {
+                    val fadeOverUnderlay = underlay != null && keepUnderlayThumb
+                    Image(
+                        bitmap = remember(previewBitmap) { previewBitmap.asImageBitmap() },
                         contentDescription = photo.name,
                         contentScale = ContentScale.Fit,
                         modifier = Modifier
-                            .aspectRatio(bitmap.width.toFloat() / bitmap.height)
+                            .aspectRatio(previewBitmap.width.toFloat() / previewBitmap.height.coerceAtLeast(1))
+                            .then(
+                                if (fadeOverUnderlay) Modifier.graphicsLayer { alpha = hdAlpha.value }
+                                else Modifier
+                            )
                             .clip(frameShape)
                     )
                 }
@@ -727,7 +1067,7 @@ private fun ZoomablePhotoPage(
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 CircularProgressIndicator(
-                    modifier = Modifier.size(24.dp),
+                    modifier = Modifier.size(24.dp).graphicsLayer(),
                     strokeWidth = 2.dp,
                     color = RollPalette.Ink
                 )
@@ -761,7 +1101,7 @@ private fun ZoomablePhotoPage(
             ) {
                 if (loadingPreview) {
                     CircularProgressIndicator(
-                        modifier = Modifier.size(10.dp),
+                        modifier = Modifier.size(10.dp).graphicsLayer(),
                         strokeWidth = 1.4.dp,
                         color = RollPalette.OnDark
                     )

@@ -246,14 +246,22 @@ internal fun AlbumDateRail(
         }
     }
 
-    val railAlpha by animateFloatAsState(
+    val reduceMotion = LocalReduceMotion.current
+    val railAlphaState = animateFloatAsState(
         targetValue = if (railState.visible) 1f else 0f,
-        animationSpec = tween(if (railState.visible) 115 else 200),
+        animationSpec = tween(
+            when {
+                reduceMotion -> 0
+                railState.visible -> 115
+                else -> 200
+            }
+        ),
         label = "rail visibility"
     )
-    val smoothFraction by animateFloatAsState(
+    // 不可见或拖拽中用 0ms，且不拆箱读在组合层，彻底避免正常滚动时跨日触发逐帧动画与重组
+    val smoothFractionState = animateFloatAsState(
         targetValue = if (railState.dragging) railState.dragFraction else externalFraction,
-        animationSpec = tween(if (railState.dragging) 0 else 80),
+        animationSpec = tween(if (railState.dragging || !railState.visible || reduceMotion) 0 else 80),
         label = "rail thumb position"
     )
 
@@ -267,8 +275,8 @@ internal fun AlbumDateRail(
         val badgeTouch = remember { MutableInteractionSource() }
         AnimatedVisibility(
             visible = railState.visible && label.isNotBlank(),
-            enter = fadeIn(tween(115)) + scaleIn(tween(140), initialScale = 0.92f),
-            exit = fadeOut(tween(190)) + scaleOut(tween(170), targetScale = 0.94f),
+            enter = if (reduceMotion) fadeIn(tween(0)) else fadeIn(tween(115)) + scaleIn(tween(140), initialScale = 0.92f),
+            exit = if (reduceMotion) fadeOut(tween(0)) else fadeOut(tween(190)) + scaleOut(tween(170), targetScale = 0.94f),
             modifier = Modifier
                 .align(Alignment.TopEnd)
                 .padding(end = 15.dp)
@@ -276,7 +284,7 @@ internal fun AlbumDateRail(
                     val h = railHeightPx.toFloat()
                     val pad = insetPx.coerceAtMost(h * 0.25f)
                     val span = (h - pad * 2f).coerceAtLeast(0f)
-                    val centerY = pad + span * (if (railState.dragging) railState.dragFraction else smoothFraction)
+                    val centerY = pad + span * (if (railState.dragging) railState.dragFraction else smoothFractionState.value)
                     val badgeH = badgeHeightPx.coerceAtLeast(1)
                     val maxTop = (railHeightPx - badgeH).coerceAtLeast(0)
                     val top = (centerY - badgeH / 2f).roundToInt().coerceIn(0, maxTop)
@@ -357,6 +365,7 @@ internal fun AlbumDateRail(
                 .width(12.dp)
                 .onSizeChanged { railHeightPx = it.height }
         ) {
+            val railAlpha = railAlphaState.value
             if (railAlpha <= 0.01f) return@Canvas
             val h = size.height
             val pad = 22.dp.toPx().coerceAtMost(h * 0.25f)
@@ -365,7 +374,7 @@ internal fun AlbumDateRail(
             val trackSpan = trackBottom - trackTop
             val cx = size.width - 4.dp.toPx()
 
-            val frac = if (railState.dragging) railState.dragFraction else smoothFraction
+            val frac = if (railState.dragging) railState.dragFraction else smoothFractionState.value
             val thumbY = trackTop + trackSpan * frac
             val thumbW = 4.dp.toPx()
             val thumbH = 26.dp.toPx()

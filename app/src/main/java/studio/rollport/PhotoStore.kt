@@ -11,6 +11,8 @@ import android.provider.DocumentsContract
 import android.provider.MediaStore
 import android.provider.MediaStore.Images.Media
 import android.provider.OpenableColumns
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import java.io.FileOutputStream
 import java.io.IOException
 import java.security.MessageDigest
@@ -29,6 +31,46 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
         val bytes = MessageDigest.getInstance("SHA-256").digest((scope + fields.joinToString("\u0000")).toByteArray())
         return android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
     }
+
+    fun hasRecords() = records.all.isNotEmpty()
+
+    /** Check only this app's recorded MediaStore IDs. A document tree can refer to
+     * any provider, so that path retains its per-document freshness check. */
+    suspend fun savedInAlbum(identity: String, shots: List<Shot>): Set<Long> {
+        val entries = records.all
+        if (entries.isEmpty()) return emptySet()
+        val photos = shots.asSequence().flatMap { it.files(DownloadFormat.BOTH) }
+        val context = currentCoroutineContext()
+        if (folder.tree != null) return photos.mapNotNull { photo ->
+            context.ensureActive()
+            if (saved(identity, photo)) photo.id else null
+        }.toSet()
+        val known = photos.mapNotNull { photo ->
+            context.ensureActive()
+            val id = entries[key(identity, photo)] as? Long ?: return@mapNotNull null
+            id to photo
+        }
+        return verifiedDownloads(known, ::publishedSizes) { photo ->
+            context.ensureActive()
+            saved(identity, photo)
+        }
+    }
+
+    // A null cursor or unsupported selection falls back to checking individual URIs.
+    private fun publishedSizes(ids: List<Long>): Map<Long, Long>? = runCatching {
+        val columns = if (android.os.Build.VERSION.SDK_INT >= 30)
+            arrayOf(Media._ID, Media.SIZE, Media.IS_PENDING, Media.IS_TRASHED)
+        else arrayOf(Media._ID, Media.SIZE, Media.IS_PENDING)
+        val selection = "${Media._ID} IN (${ids.joinToString(",") { "?" }})"
+        resolver.query(gallery, columns, selection, ids.map { it.toString() }.toTypedArray(), null)?.use { rows ->
+            val sizes = HashMap<Long, Long>()
+            while (rows.moveToNext()) {
+                if (rows.getInt(2) == 0 && (rows.columnCount == 3 || rows.getInt(3) == 0))
+                    sizes[rows.getLong(0)] = rows.getLong(1)
+            }
+            sizes
+        }
+    }.getOrNull()
 
     fun saved(identity: String, photo: Photo): Boolean {
         if (folder.tree != null) {
@@ -50,19 +92,25 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
         }.getOrDefault(false)
     }
 
-    fun save(identity: String, photo: Photo, publication: Photo, write: (FileOutputStream) -> Unit) {
-        val uri = publish(publication.name, captureTime(publication.taken), photo.size, write)
+    suspend fun save(
+        identity: String, photo: Photo, publication: Photo, beforePublish: suspend () -> Unit = {},
+        write: (FileOutputStream) -> Unit
+    ) {
+        val uri = publish(publication.name, captureTime(publication.taken), photo.size, write, beforePublish)
         val key = key(identity, photo)
         if (folder.tree != null) records.edit().putString(key, uri.toString()).apply()
         else records.edit().putLong(key, ContentUris.parseId(uri)).apply()
     }
 
-    fun saveCopy(stem: String, taken: LocalDateTime?, write: (FileOutputStream) -> Unit) {
-        publish(stem.take(180) + "_RollPort.jpg", taken, null, write)
+    suspend fun saveCopy(
+        stem: String, taken: LocalDateTime?, beforePublish: suspend () -> Unit, write: (FileOutputStream) -> Unit
+    ) {
+        publish(stem.take(180) + "_RollPort.jpg", taken, null, write, beforePublish)
     }
 
-    private fun publish(
-        name: String, taken: LocalDateTime?, expected: Long?, write: (FileOutputStream) -> Unit
+    private suspend fun publish(
+        name: String, taken: LocalDateTime?, expected: Long?, write: (FileOutputStream) -> Unit,
+        beforePublish: suspend () -> Unit = {}
     ): Uri {
         val mime = when (name.substringAfterLast('.').lowercase()) {
             "nef" -> "image/x-nikon-nef"
@@ -97,6 +145,8 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
                 val length = file.channel.size()
                 requireTransfer(length > 0 && (expected == null || length == expected), "照片长度校验失败")
             }
+            beforePublish()
+            currentCoroutineContext().ensureActive()
             if (tree == null) {
                 val publish = ContentValues().apply { put(Media.IS_PENDING, 0) }
                 requireTransfer(resolver.update(uri, publish, null, null) == 1, "无法完成相册保存")
