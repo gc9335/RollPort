@@ -58,6 +58,7 @@ internal class UsbCamera private constructor(
             if (slot and 0xffff == 0) continue
             val handles = mtp.getObjectHandles(slot, 0, 0)
                 ?: throw IOException("无法访问存储卡，请检查相机和数据线")
+            if (storage.size == 1) return handles
             handles.forEach { ids.add(it) }
         }
         return ids.toIntArray()

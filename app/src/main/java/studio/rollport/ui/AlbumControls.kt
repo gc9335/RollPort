@@ -2,22 +2,20 @@ package studio.rollport.ui
 
 import android.content.Context
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.grid.LazyGridState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -25,11 +23,15 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
-import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalConfiguration
@@ -42,15 +44,13 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Popup
-import androidx.compose.ui.window.PopupProperties
 import studio.rollport.DownloadFormat
+import studio.rollport.LiveMode
+import studio.rollport.RollActions
 import studio.rollport.RollState
 import studio.rollport.Shot
-import studio.rollport.gridDensities
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlin.math.PI
@@ -80,6 +80,7 @@ internal data class ScrollTopRequest(
 private const val ALBUM_PREFS = "album_ui"
 private const val KEY_LAYOUT = "layout"
 private const val KEY_DENSITY = "density"
+private const val KEY_FOLD_BURSTS = "fold_bursts"
 
 @Stable
 internal class AlbumNavigation(context: Context? = null) {
@@ -90,6 +91,21 @@ internal class AlbumNavigation(context: Context? = null) {
         private set
     var density by mutableFloatStateOf(loadDensity())
         private set
+    private val foldBurstsState = mutableStateOf(prefs?.getBoolean(KEY_FOLD_BURSTS, true) ?: true)
+    var foldBursts: Boolean
+        get() = foldBurstsState.value
+        set(value) {
+            if (foldBurstsState.value == value) return
+            foldBurstsState.value = value
+            prefs?.edit()?.putBoolean(KEY_FOLD_BURSTS, value)?.apply()
+        }
+    var expandedBursts by mutableStateOf<Set<Long>>(emptySet())
+    var liveDialogOpen by mutableStateOf(false)
+    var nefDialogOpen by mutableStateOf(false)
+
+    fun toggleBurst(id: Long) {
+        expandedBursts = if (id in expandedBursts) expandedBursts - id else expandedBursts + id
+    }
 
     val columns: Int get() = density.roundToInt().coerceIn(2, 8)
 
@@ -393,9 +409,11 @@ internal class AlbumNavigation(context: Context? = null) {
 }
 
 @Composable
-internal fun rememberAlbumNavigation(session: Int): AlbumNavigation {
+internal fun rememberAlbumNavigation(session: Int, startTab: studio.rollport.StartTab): AlbumNavigation {
     val context = LocalContext.current
-    return remember(session, context) { AlbumNavigation(context) }
+    return remember(session, context) {
+        AlbumNavigation(context).apply { period = Period.valueOf(startTab.name) }
+    }
 }
 
 @Composable
@@ -413,7 +431,7 @@ internal fun SlidingTabs(
     var lastTapUptime by remember { mutableLongStateOf(0L) }
     val position = animateFloatAsState(
         active.toFloat(),
-        if (reduceMotion) tween(0) else spring(0.82f, 500f),
+        if (reduceMotion) snap() else spring(dampingRatio = 1f, stiffness = 620f),
         label = "tab"
     )
     val height = if (compact) 34.dp else 40.dp
@@ -428,7 +446,7 @@ internal fun SlidingTabs(
             val cell = maxWidth / labels.size.toFloat()
             Box(
                 Modifier
-                    .offset { IntOffset((cell.toPx() * position.value).roundToInt(), 0) }
+                    .graphicsLayer { translationX = cell.toPx() * position.value }
                     .width(cell)
                     .height(height)
                     .background(RollPalette.AccentSoft, CircleShape)
@@ -437,7 +455,8 @@ internal fun SlidingTabs(
                 labels.forEachIndexed { i, text ->
                     val color by animateColorAsState(
                         if (i != active) RollPalette.InkSecondary else RollPalette.Accent,
-                        tween(175), label = "tab label"
+                        if (reduceMotion) snap() else tween(150, easing = SmoothEasing),
+                        label = "tab label"
                     )
                     Box(
                         Modifier
@@ -491,26 +510,24 @@ internal fun FormatChoice(
 @Composable
 internal fun AlbumHeader(
     state: RollState,
+    actions: RollActions,
     onSelect: () -> Unit,
     album: AlbumNavigation,
     onLeaveSubView: (() -> Unit)?,
-    onRefresh: () -> Unit,
-    onDiagnostics: () -> Unit,
-    onLocation: () -> Unit,
-    onLocalFrame: () -> Unit,
-    onDisconnect: () -> Unit,
     modifier: Modifier = Modifier,
     leaveDescription: String = "返回相册",
-    compact: Boolean = false
+    compact: Boolean = false,
+    filterActive: Boolean = false,
+    onSearch: (() -> Unit)? = null
 ) {
-    var settingsOpen by remember { mutableStateOf(false) }
     val canSelect = state.shots.isNotEmpty() && !album.inMonthOverview
     val camera = state.camera.substringBefore(" · ")
+    val liveActive = state.liveMode != LiveMode.OFF || state.liveStarting
 
     Row(
         modifier.fillMaxWidth(),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 9.dp)
+        horizontalArrangement = Arrangement.spacedBy(if (compact) 6.dp else 7.dp)
     ) {
         if (onLeaveSubView != null) {
             RollCircleIconButton(
@@ -525,12 +542,20 @@ internal fun AlbumHeader(
             Row(
                 Modifier.weight(1f),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(if (liveActive) 6.dp else 8.dp)
             ) {
-                Text("相册", color = RollPalette.Ink, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1)
+                Text("相册", color = RollPalette.Ink, fontSize = 19.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                 if (state.listing) CircularProgressIndicator(
                     Modifier.size(13.dp), strokeWidth = 1.5.dp, color = RollPalette.Accent
                 )
+                if (liveActive) {
+                    LiveStatusPill(
+                        mode = state.liveMode,
+                        starting = state.liveStarting,
+                        compact = true,
+                        onClick = { album.liveDialogOpen = true }
+                    )
+                }
                 Box(Modifier.size(6.dp).background(RollPalette.Ready, CircleShape))
                 Text(
                     camera,
@@ -547,17 +572,26 @@ internal fun AlbumHeader(
                         color = RollPalette.InkSecondary,
                         fontSize = 11.5.sp,
                         maxLines = 1,
+                        softWrap = false,
                         fontWeight = FontWeight.Medium
                     )
                 }
             }
         } else {
             Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("相册", color = RollPalette.Ink, fontSize = 26.sp, fontWeight = FontWeight.Bold)
+                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("相册", color = RollPalette.Ink, fontSize = 26.sp, fontWeight = FontWeight.Bold, maxLines = 1, softWrap = false)
                     if (state.listing) CircularProgressIndicator(
                         Modifier.size(14.dp), strokeWidth = 1.6.dp, color = RollPalette.Accent
                     )
+                    if (liveActive) {
+                        LiveStatusPill(
+                            mode = state.liveMode,
+                            starting = state.liveStarting,
+                            compact = false,
+                            onClick = { album.liveDialogOpen = true }
+                        )
+                    }
                 }
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Box(Modifier.size(6.dp).background(RollPalette.Ready, CircleShape))
@@ -576,11 +610,15 @@ internal fun AlbumHeader(
                             color = RollPalette.InkSecondary,
                             fontSize = 11.5.sp,
                             maxLines = 1,
+                            softWrap = false,
                             fontWeight = FontWeight.Medium
                         )
                     }
                 }
             }
+        }
+        if (onSearch != null && (state.shots.isNotEmpty() || filterActive)) {
+            SearchButton(active = filterActive, onClick = onSearch)
         }
         if (canSelect) {
             Surface(
@@ -590,207 +628,261 @@ internal fun AlbumHeader(
                 Text(
                     "选择",
                     Modifier.padding(
-                        horizontal = if (compact) 14.dp else 17.dp,
+                        horizontal = if (compact) 12.dp else 14.dp,
                         vertical = if (compact) 6.dp else 9.dp
                     ),
                     fontSize = if (compact) 12.sp else 13.sp,
-                    fontWeight = FontWeight.SemiBold
-                )
-            }
-        }
-        Box {
-            RollCircleIconButton(
-                onClick = { settingsOpen = true },
-                size = if (compact) 34.dp else 38.dp,
-                modifier = Modifier.semantics { contentDescription = "相册设置" }
-            ) {
-                GearGlyph(RollPalette.Ink)
-            }
-            if (settingsOpen) {
-                AlbumSettingsPopup(
-                    state = state,
-                    album = album,
-                    dismiss = { settingsOpen = false },
-                    onRefresh = { settingsOpen = false; onRefresh() },
-                    onLocation = { settingsOpen = false; onLocation() },
-                    onLocalFrame = { settingsOpen = false; onLocalFrame() },
-                    onDiagnostics = { settingsOpen = false; onDiagnostics() },
-                    onDisconnect = { settingsOpen = false; onDisconnect() }
+                    fontWeight = FontWeight.SemiBold,
+                    maxLines = 1,
+                    softWrap = false
                 )
             }
         }
     }
+
+    if (album.liveDialogOpen) {
+        LiveImportDialog(
+            state = state,
+            actions = actions,
+            onDismiss = { album.liveDialogOpen = false }
+        )
+    }
+    if (album.nefDialogOpen) {
+        NefBackfillDialog(
+            state = state,
+            actions = actions,
+            onDismiss = { album.nefDialogOpen = false }
+        )
+    }
 }
 
 @Composable
-private fun AlbumSettingsPopup(
-    state: RollState,
-    album: AlbumNavigation,
-    dismiss: () -> Unit,
-    onRefresh: () -> Unit,
-    onLocation: () -> Unit,
-    onLocalFrame: () -> Unit,
-    onDiagnostics: () -> Unit,
-    onDisconnect: () -> Unit
+private fun LiveStatusPill(
+    mode: LiveMode,
+    starting: Boolean,
+    compact: Boolean,
+    onClick: () -> Unit
 ) {
-    val screenH = LocalConfiguration.current.screenHeightDp.dp
-    val maxPopupH = (screenH - 64.dp).coerceIn(180.dp, 460.dp)
-    val offset = with(LocalDensity.current) { (if (screenH < 500.dp) 36.dp else 42.dp).roundToPx() }
-    val presets = listOf("大图", "标准", "紧凑", "一览")
-    Popup(
-        alignment = Alignment.TopEnd,
-        offset = IntOffset(0, offset),
-        properties = PopupProperties(focusable = true),
-        onDismissRequest = dismiss
+    val label = when {
+        starting -> if (compact) "准备" else "准备中"
+        mode == LiveMode.JPG -> if (compact) "边拍" else "边拍 JPG"
+        mode == LiveMode.BOTH -> "JPG+NEF"
+        else -> return
+    }
+    val desc = when {
+        starting -> "边拍边传准备中，点击管理"
+        mode == LiveMode.JPG -> "边拍边传 JPG 已开启，点击管理"
+        else -> "边拍边传 JPG+NEF 已开启，点击管理"
+    }
+    val reduceMotion = LocalReduceMotion.current
+    Surface(
+        onClick = onClick,
+        shape = CircleShape,
+        color = RollPalette.AccentSoft,
+        border = BorderStroke(0.75.dp, RollPalette.Accent.copy(alpha = 0.34f)),
+        modifier = Modifier.semantics { contentDescription = desc }
     ) {
-        val arrival = remember { Animatable(0f) }
-        LaunchedEffect(Unit) { arrival.animateTo(1f, spring(0.82f, 680f)) }
-        Box(Modifier.padding(9.dp)) {
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = RollPalette.Surface,
-                border = BorderStroke(0.75.dp, RollPalette.Border),
-                shadowElevation = 10.dp,
-                modifier = Modifier.graphicsLayer {
-                    transformOrigin = TransformOrigin(0.92f, 0f)
-                    alpha = arrival.value.coerceIn(0f, 1f)
-                    scaleX = 0.89f + arrival.value * 0.11f
-                    scaleY = scaleX
-                }
-            ) {
-                Column(
+        Row(
+            modifier = Modifier.padding(
+                horizontal = if (compact) 7.dp else 8.dp,
+                vertical = if (compact) 3.dp else 4.dp
+            ),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(4.dp)
+        ) {
+            if (starting && !reduceMotion) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(9.dp),
+                    strokeWidth = 1.4.dp,
+                    color = RollPalette.Accent
+                )
+            } else {
+                Box(
                     Modifier
-                        .width(238.dp)
-                        .heightIn(max = maxPopupH)
-                        .verticalScroll(rememberScrollState())
-                        .padding(10.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    SlidingTabs(
-                        labels = AlbumLayout.entries.map { it.label },
-                        active = album.layout.ordinal,
-                        onSelect = { album.setLayoutMode(AlbumLayout.entries[it]) },
-                        compact = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(5.dp)
-                    ) {
-                        presets.forEachIndexed { idx, title ->
-                            val targetCols = gridDensities[idx]
-                            val active = abs(album.density - targetCols.toFloat()) < 0.18f
-                            val touch = remember { MutableInteractionSource() }
-                            val fill by animateColorAsState(
-                                if (active) RollPalette.AccentSoft else RollPalette.Paper,
-                                tween(140), label = "density preset"
-                            )
-                            val tint by animateColorAsState(
-                                if (active) RollPalette.Accent else RollPalette.InkSecondary,
-                                tween(140), label = "density tint"
-                            )
-                            Column(
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .pressFeedback(touch)
-                                    .clip(RoundedCornerShape(13.dp))
-                                    .background(fill)
-                                    .selectable(
-                                        selected = active,
-                                        interactionSource = touch,
-                                        indication = null,
-                                        role = Role.RadioButton
-                                    ) {
-                                        album.resize(targetCols)
-                                    }
-                                    .padding(vertical = 8.dp),
-                                horizontalAlignment = Alignment.CenterHorizontally,
-                                verticalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                DensityGlyph(idx, tint)
-                                Text(
-                                    text = title,
-                                    color = tint,
-                                    fontSize = 11.sp,
-                                    fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    maxLines = 1
-                                )
-                            }
-                        }
-                    }
-
-                    Box(
-                        Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 4.dp)
-                            .height(0.75.dp)
-                            .background(RollPalette.Border)
-                    )
-
-                    Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-                        MenuRow(
-                            "刷新相册",
-                            enabled = !state.listing && state.progress == null,
-                            icon = { RollIcons.Refresh(it, size = 18.dp) },
-                            onClick = onRefresh
-                        )
-                        MenuRow(
-                            "保存位置",
-                            enabled = state.progress == null,
-                            icon = { FolderGlyph(it) },
-                            onClick = onLocation
-                        )
-                        MenuRow(
-                            "本地照片加水印",
-                            enabled = state.progress == null,
-                            icon = { RollIcons.SelectGrid(it, size = 18.dp) },
-                            onClick = onLocalFrame
-                        )
-                        MenuRow(
-                            "连接日志",
-                            icon = { RollIcons.Terminal(it, size = 18.dp) },
-                            onClick = onDiagnostics
-                        )
-                        MenuRow(
-                            "断开相机",
-                            enabled = state.progress == null,
-                            danger = true,
-                            icon = { RollIcons.Disconnect(it, size = 18.dp) },
-                            onClick = onDisconnect
-                        )
-                    }
-                }
+                        .size(if (compact) 5.dp else 5.5.dp)
+                        .background(RollPalette.Accent, CircleShape)
+                )
             }
+            Text(
+                text = label,
+                color = RollPalette.Accent,
+                fontFamily = RollSans,
+                fontSize = if (compact) 10.5.sp else 11.sp,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 1,
+                softWrap = false
+            )
         }
     }
 }
 
 @Composable
-internal fun AlbumMenu(above: Boolean, dismiss: () -> Unit, content: @Composable ColumnScope.() -> Unit) {
-    val offset = with(LocalDensity.current) { (if (above) (-48).dp else 40.dp).roundToPx() }
-    Popup(
-        alignment = if (above) Alignment.BottomEnd else Alignment.TopEnd,
-        offset = IntOffset(0, offset),
-        properties = PopupProperties(focusable = true),
-        onDismissRequest = dismiss
+internal fun MenuValueRow(
+    title: String,
+    value: String,
+    active: Boolean,
+    icon: @Composable (Color) -> Unit,
+    onClick: () -> Unit
+) {
+    val ink = if (active) RollPalette.Accent else RollPalette.Ink
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 43.dp)
+            .clip(RoundedCornerShape(15.dp))
+            .background(if (active) RollPalette.AccentSoft else Color.Transparent)
+            .clickable(role = Role.Button, onClick = onClick)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically
     ) {
-        val arrival = remember { Animatable(0f) }
-        LaunchedEffect(Unit) { arrival.animateTo(1f, spring(0.82f, 700f)) }
-        Box(Modifier.padding(9.dp)) {
-            Surface(
-                shape = RoundedCornerShape(23.dp), color = RollPalette.Surface,
-                border = BorderStroke(0.75.dp, RollPalette.Border), shadowElevation = 9.dp,
-                modifier = Modifier.graphicsLayer {
-                    transformOrigin = TransformOrigin(0.9f, if (above) 1f else 0f)
-                    alpha = arrival.value.coerceIn(0f, 1f)
-                    scaleX = 0.88f + arrival.value * 0.12f
-                    scaleY = scaleX
-                }
-            ) {
-                Column(Modifier.width(166.dp).padding(6.dp), content = content)
-            }
+        icon(ink)
+        Text(
+            title,
+            Modifier.weight(1f),
+            color = ink,
+            fontFamily = RollSans,
+            fontSize = 13.5.sp,
+            fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Text(
+            value,
+            color = if (active) RollPalette.Accent else RollPalette.InkSecondary,
+            fontFamily = RollSans,
+            fontSize = 12.sp,
+            fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
+            maxLines = 1,
+            softWrap = false
+        )
+    }
+}
+
+@Composable
+internal fun MenuToggleRow(
+    title: String,
+    checked: Boolean,
+    icon: @Composable (Color) -> Unit,
+    onToggle: (Boolean) -> Unit
+) {
+    val reduceMotion = LocalReduceMotion.current
+    val trackColor = animateColorAsState(
+        targetValue = if (checked) RollPalette.Accent else RollPalette.Border,
+        animationSpec = if (reduceMotion) snap() else tween(150, easing = SmoothEasing),
+        label = "fold track"
+    )
+    val knobFraction = animateFloatAsState(
+        targetValue = if (checked) 1f else 0f,
+        animationSpec = if (reduceMotion) snap() else spring(dampingRatio = 1f, stiffness = 700f),
+        label = "fold knob"
+    )
+    val travelPx = with(LocalDensity.current) { 14.dp.toPx() }
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 43.dp)
+            .clip(RoundedCornerShape(15.dp))
+            .toggleable(value = checked, role = Role.Switch, onValueChange = onToggle)
+            .padding(horizontal = 11.dp, vertical = 7.dp),
+        horizontalArrangement = Arrangement.spacedBy(11.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        icon(RollPalette.Ink)
+        Text(
+            title,
+            Modifier.weight(1f),
+            color = RollPalette.Ink,
+            fontFamily = RollSans,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.Medium,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+        Box(
+            modifier = Modifier
+                .size(width = 34.dp, height = 20.dp)
+                .clip(CircleShape)
+                .drawBehind { drawRect(trackColor.value) }
+                .padding(3.dp),
+            contentAlignment = Alignment.CenterStart
+        ) {
+            Box(
+                modifier = Modifier
+                    .graphicsLayer { translationX = knobFraction.value * travelPx }
+                    .size(14.dp)
+                    .background(RollPalette.Surface, CircleShape)
+            )
         }
+    }
+}
+
+@Composable
+internal fun LiveStreamGlyph(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val stroke = Stroke(width = 1.6.dp.toPx(), cap = StrokeCap.Round)
+        val cx = size.width * 0.5f
+        val cy = size.height * 0.52f
+        drawCircle(color = color, radius = size.minDimension * 0.11f, center = Offset(cx, cy))
+        val inner = size.minDimension * 0.25f
+        val outer = size.minDimension * 0.41f
+        for (r in floatArrayOf(inner, outer)) {
+            val tl = Offset(cx - r, cy - r)
+            val sz = Size(r * 2f, r * 2f)
+            drawArc(color, startAngle = 142f, sweepAngle = 76f, useCenter = false, topLeft = tl, size = sz, style = stroke)
+            drawArc(color, startAngle = -38f, sweepAngle = 76f, useCenter = false, topLeft = tl, size = sz, style = stroke)
+        }
+    }
+}
+
+@Composable
+internal fun NefBackfillGlyph(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val sw = 1.55.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val w = size.width
+        val h = size.height
+        val back = Path().apply {
+            moveTo(w * 0.28f, h * 0.15f)
+            lineTo(w * 0.78f, h * 0.15f)
+            lineTo(w * 0.85f, h * 0.22f)
+            lineTo(w * 0.85f, h * 0.66f)
+        }
+        drawPath(back, color = color.copy(alpha = 0.65f), style = stroke)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(w * 0.15f, h * 0.29f),
+            size = Size(w * 0.58f, h * 0.56f),
+            cornerRadius = CornerRadius(2.8.dp.toPx()),
+            style = stroke
+        )
+        val ax = w * 0.44f
+        drawLine(color, Offset(ax, h * 0.42f), Offset(ax, h * 0.71f), strokeWidth = sw, cap = StrokeCap.Round)
+        val head = Path().apply {
+            moveTo(ax - w * 0.12f, h * 0.60f)
+            lineTo(ax, h * 0.72f)
+            lineTo(ax + w * 0.12f, h * 0.60f)
+        }
+        drawPath(head, color = color, style = stroke)
+    }
+}
+
+@Composable
+internal fun BurstFoldGlyph(color: Color) {
+    Canvas(Modifier.size(18.dp)) {
+        val sw = 1.55.dp.toPx()
+        val stroke = Stroke(width = sw, cap = StrokeCap.Round, join = StrokeJoin.Round)
+        val w = size.width
+        val h = size.height
+        drawLine(color.copy(alpha = 0.52f), Offset(w * 0.30f, h * 0.17f), Offset(w * 0.70f, h * 0.17f), sw, StrokeCap.Round)
+        drawLine(color.copy(alpha = 0.78f), Offset(w * 0.22f, h * 0.30f), Offset(w * 0.78f, h * 0.30f), sw, StrokeCap.Round)
+        drawRoundRect(
+            color = color,
+            topLeft = Offset(w * 0.15f, h * 0.43f),
+            size = Size(w * 0.70f, h * 0.42f),
+            cornerRadius = CornerRadius(2.8.dp.toPx()),
+            style = stroke
+        )
     }
 }
 
@@ -826,7 +918,7 @@ internal fun MenuRow(
 }
 
 @Composable
-private fun GearGlyph(color: Color, modifier: Modifier = Modifier) {
+internal fun GearGlyph(color: Color, modifier: Modifier = Modifier) {
     Canvas(modifier.size(19.dp)) {
         val sw = size.minDimension * 0.088f
         val rInner = size.minDimension * 0.145f
@@ -852,7 +944,7 @@ private fun GearGlyph(color: Color, modifier: Modifier = Modifier) {
 }
 
 @Composable
-private fun DensityGlyph(index: Int, color: Color) {
+internal fun DensityGlyph(index: Int, color: Color) {
     Canvas(Modifier.size(15.dp)) {
         val count = (index + 2).coerceAtMost(4)
         val step = size.width / count
@@ -869,25 +961,47 @@ private fun DensityGlyph(index: Int, color: Color) {
 }
 
 @Composable
+internal fun SettingsEntry(
+    onClick: () -> Unit,
+    size: Dp,
+    enabled: Boolean = true
+) {
+    RollCircleIconButton(
+        onClick = onClick,
+        enabled = enabled,
+        size = size,
+        modifier = Modifier
+            .semantics { contentDescription = "设置" }
+    ) {
+        GearGlyph(RollPalette.Ink)
+    }
+}
+
+@Composable
 internal fun AlbumDock(
     album: AlbumNavigation,
     shots: List<Shot>,
+    onSettings: () -> Unit,
     onCalendar: () -> Unit,
     modifier: Modifier = Modifier,
     compact: Boolean = false
 ) {
+    val narrow = compact || LocalConfiguration.current.screenWidthDp < 360
+    val entrySize = if (narrow) 40.dp else 48.dp
+    val spacing = if (narrow) 8.dp else 10.dp
     Row(
-        modifier.widthIn(max = if (compact) 264.dp else 296.dp).fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(if (compact) 8.dp else 10.dp),
+        modifier.widthIn(max = if (compact) 304.dp else 344.dp).fillMaxWidth(),
+        horizontalArrangement = Arrangement.spacedBy(spacing),
         verticalAlignment = Alignment.CenterVertically
     ) {
+        SettingsEntry(onSettings, size = entrySize)
         SlidingTabs(
             Period.entries.map { it.label }, album.period.ordinal,
             onSelect = { album.open(Period.entries[it], shots) },
             modifier = Modifier.weight(1f).albumSwipe(true, album, shots, tray = true),
-            compact = compact,
+            compact = narrow,
             onDoubleTapActive = { album.requestScrollToTop() }
         )
-        CalendarEntry(onCalendar, size = if (compact) 40.dp else 48.dp)
+        CalendarEntry(onCalendar, size = entrySize)
     }
 }

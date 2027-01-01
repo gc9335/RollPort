@@ -1,6 +1,7 @@
 """Local PTP/IP fixture for RollPort. Only binds to the host loopback interface.
 
 python tools/mock_camera.py <folder with JPEG/NEF photos>
+Use --interrupt-once DSC_0001.NEF to test a failed RAW transfer and a clean reconnect.
 Optional tiny JPEGs: <folder>/thumbs/<original stem>.jpg
 The Android emulator can reach the host at 10.0.2.2. No physical camera required.
 """
@@ -198,6 +199,11 @@ def serve(listener, cmd, photos, options):
                 for start in range(0, len(value), 65536):
                     piece = value[start:start + 65536]
                     if op in (0x1009, 0x101b, 0x9431):
+                        target = getattr(options, "interrupt_once", None)
+                        if target and start >= 131072 and photos[args[0]].name.casefold() == target.casefold():
+                            options.interrupt_once = None
+                            print(f"intentional interruption: {target} at {start} bytes", flush=True)
+                            return
                         if options.interrupt and start >= 65536:
                             print("intentional interruption", flush=True)
                             return
@@ -213,6 +219,7 @@ if __name__ == "__main__":
     parser.add_argument("--model", default="NIKON Z 30 · TEST", help="PTP device model to report, e.g. NIKON Z6_3")
     parser.add_argument("--delay", type=int, default=0, help="milliseconds per 64 KiB of object data")
     parser.add_argument("--interrupt", action="store_true", help="cut downloads short")
+    parser.add_argument("--interrupt-once", metavar="FILE", help="drop one named file once after 128 KiB")
     parser.add_argument("--pair", action="store_true", help="require test STA registration (code 0208)")
     parser.add_argument("--sta-media", action="store_true", help="simulate Nikon's PC-mode directory and partial reads")
     parser.add_argument("--previews", action="store_true", help="advertise Nikon FHD and medium preview commands")

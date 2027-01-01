@@ -32,6 +32,7 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import kotlinx.coroutines.*
@@ -82,6 +83,8 @@ internal fun FrameEditor(input: FrameInput, actions: RollActions, onBack: () -> 
     var visible by remember(input, index) { mutableStateOf<FrameSpec?>(null) }
     var exported by remember(input) { mutableStateOf<FrameSpec?>(null) }
     var busy by remember { mutableStateOf<Job?>(null) }
+    var sharing by remember(input) { mutableStateOf(false) }
+    var shared by remember(input) { mutableIntStateOf(0) }
     var completed by remember(input, spec) { mutableIntStateOf(0) }
     var error by remember(input) { mutableStateOf("") }
     var notice by remember(input) { mutableStateOf("") }
@@ -174,6 +177,37 @@ internal fun FrameEditor(input: FrameInput, actions: RollActions, onBack: () -> 
 
     val saved = exported == spec
     val hasEffect = spec.style != FrameStyle.NONE || !mark.blank
+    val reduceMotion = LocalReduceMotion.current
+    fun share() {
+        if (busy != null || visible != spec || photo == null || !hasEffect) return
+        focus.clearFocus()
+        val request = spec
+        val metadata = if (count > 1) CaptureInfo() else info
+        val picked = (input as? FrameInput.Local)?.uri
+        error = ""
+        shared = 0
+        sharing = true
+        val job = scope.launch {
+            try {
+                actions.shareFrames(shots, request, metadata, picked) { done ->
+                    shared = done.coerceIn(0, count)
+                }
+                prefs.saveSpec(request)
+            } catch (e: CancellationException) {
+                notice = "已取消分享"
+                throw e
+            } catch (_: OutOfMemoryError) {
+                error = "可用内存不足，请关闭其他应用后重试"
+            } catch (e: Exception) {
+                error = "无法分享水印图，" + (e.message?.takeIf { it.isNotBlank() }?.take(70) ?: "请检查连接或存储空间")
+            } finally {
+                sharing = false
+                shared = 0
+                busy = null
+            }
+        }
+        if (job.isActive) busy = job
+    }
     Surface(modifier = Modifier.fillMaxSize(), color = RollPalette.Paper) {
         BoxWithConstraints(Modifier.fillMaxSize()) {
             val isLandscape = maxWidth > maxHeight && maxHeight < 500.dp
@@ -188,41 +222,74 @@ internal fun FrameEditor(input: FrameInput, actions: RollActions, onBack: () -> 
                     ),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
+                val narrow = this@BoxWithConstraints.maxWidth < 360.dp
+                val saving = busy != null && !sharing
+                val ready = visible == spec && !saved && hasEffect
+                val canShare = busy == null && visible == spec && photo != null && hasEffect
                 Row(
-                    Modifier.fillMaxWidth().height(if (isLandscape) 40.dp else 46.dp),
+                    Modifier.fillMaxWidth().heightIn(min = if (isLandscape) 40.dp else 46.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     RollCircleIconButton(onClick = ::back, size = if (isLandscape) 34.dp else 38.dp,
                         modifier = Modifier.semantics { contentDescription = "返回照片" }) {
                         RollIcons.ChevronLeft(RollPalette.Ink)
                     }
-                    Text(if (count > 1) "批量水印" else "水印预览", Modifier.weight(1f).padding(start = 12.dp), fontWeight = FontWeight.Bold,
-                        fontSize = if (isLandscape) 16.sp else 18.sp, maxLines = 1, color = RollPalette.Ink, fontFamily = RollSans)
-                    val ready = visible == spec && !saved && hasEffect
-                    Surface(
-                        onClick = { if (busy != null) busy?.cancel() else save() },
-                        enabled = busy != null || ready,
-                        shape = CircleShape, color = if (saved) RollPalette.AccentSoft else if (ready || busy != null)
-                            RollPalette.Ink else RollPalette.SurfacePressed
-                    ) {
-                        Row(Modifier.height(if (isLandscape) 36.dp else 40.dp).padding(horizontal = 16.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            if (busy != null) CircularProgressIndicator(Modifier.size(13.dp),
-                                strokeWidth = 1.4.dp, color = RollPalette.OnDark)
-                            if (saved) RollIcons.Check(RollPalette.Accent, size = 14.dp)
-                            Text(when {
-                                busy != null -> if (count > 1) "取消  ${(completed + 1).coerceAtMost(count)}/$count" else "取消"
-                                saved -> "已保存"
-                                completed > 0 -> "继续保存"
-                                count > 1 -> "保存 $count 张"
-                                else -> "保存水印图"
-                            }, fontWeight = FontWeight.SemiBold, fontFamily = RollSans, fontSize = 13.sp,
-                                maxLines = 1, color = when {
-                                    saved -> RollPalette.Accent
-                                    ready || busy != null -> RollPalette.OnDark
-                                    else -> RollPalette.InkMuted
-                                })
+                    Text(if (count > 1) "批量水印" else "水印预览",
+                        Modifier.weight(1f).padding(start = if (narrow) 8.dp else 12.dp, end = 8.dp),
+                        fontWeight = FontWeight.Bold, fontSize = if (isLandscape) 16.sp else 18.sp,
+                        maxLines = 1, overflow = TextOverflow.Ellipsis, color = RollPalette.Ink, fontFamily = RollSans)
+                    if (sharing) {
+                        Surface(
+                            onClick = { busy?.cancel() },
+                            shape = CircleShape, color = RollPalette.AccentSoft,
+                            border = BorderStroke(1.dp, RollPalette.Accent.copy(alpha = 0.35f))
+                        ) {
+                            Row(Modifier.heightIn(min = if (isLandscape) 36.dp else 40.dp)
+                                .padding(horizontal = if (isLandscape || narrow) 12.dp else 15.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (!reduceMotion) CircularProgressIndicator(Modifier.size(13.dp),
+                                    strokeWidth = 1.4.dp, color = RollPalette.Accent)
+                                Text(if (count > 1) "取消分享 $shared/$count" else "取消分享",
+                                    fontWeight = FontWeight.SemiBold, fontFamily = RollSans, fontSize = 13.sp,
+                                    maxLines = 1, color = RollPalette.Accent)
+                            }
+                        }
+                    } else {
+                        if (!saving) {
+                            ShareButton(
+                                enabled = canShare,
+                                onClick = ::share,
+                                compact = isLandscape || narrow
+                            )
+                            Spacer(Modifier.width(if (isLandscape || narrow) 6.dp else 8.dp))
+                        }
+                        Surface(
+                            onClick = { if (saving) busy?.cancel() else save() },
+                            enabled = saving || ready,
+                            shape = CircleShape, color = if (saved) RollPalette.AccentSoft else if (ready || saving)
+                                RollPalette.Ink else RollPalette.SurfacePressed
+                        ) {
+                            Row(Modifier.heightIn(min = if (isLandscape) 36.dp else 40.dp)
+                                .padding(horizontal = if (isLandscape || narrow) 12.dp else 16.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                                if (saving && !reduceMotion) CircularProgressIndicator(Modifier.size(13.dp),
+                                    strokeWidth = 1.4.dp, color = RollPalette.OnDark)
+                                if (saved) RollIcons.Check(RollPalette.Accent, size = 14.dp)
+                                Text(when {
+                                    saving -> if (count > 1) "取消保存 ${(completed + 1).coerceAtMost(count)}/$count" else "取消保存"
+                                    saved -> "已保存"
+                                    completed > 0 -> "继续保存"
+                                    count > 1 -> "保存 $count 张"
+                                    else -> "保存水印图"
+                                }, fontWeight = FontWeight.SemiBold, fontFamily = RollSans, fontSize = 13.sp,
+                                    maxLines = 1, color = when {
+                                        saved -> RollPalette.Accent
+                                        ready || saving -> RollPalette.OnDark
+                                        else -> RollPalette.InkMuted
+                                    })
+                            }
                         }
                     }
                 }
@@ -336,8 +403,9 @@ internal fun FrameEditor(input: FrameInput, actions: RollActions, onBack: () -> 
             }
             val output = image
             androidx.compose.animation.AnimatedVisibility(
-                visible = inspect && output != null, enter = fadeIn(tween(160)) + scaleIn(initialScale = 0.96f),
-                exit = fadeOut(tween(140))
+                visible = inspect && output != null,
+                enter = if (reduceMotion) EnterTransition.None else fadeIn(tween(160)) + scaleIn(initialScale = 0.96f),
+                exit = if (reduceMotion) ExitTransition.None else fadeOut(tween(140))
             ) {
                 if (output != null) InspectFrame(output) { inspect = false }
             }

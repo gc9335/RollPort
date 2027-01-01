@@ -5,9 +5,57 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class AlbumSyncTest {
+    @Test fun refreshRemovesDeletedLocalCopiesAndPreservesNewArrivals() {
+        assertEquals(setOf(2L, 3L, 4L), reconcileSaved(
+            current = setOf(1L, 2L, 3L), checked = setOf(1L, 2L), found = setOf(2L, 4L),
+            publishedDuringCheck = false))
+    }
+
+    @Test fun aConcurrentSaveCannotBeUndoneByAnOlderQuery() {
+        val live = setOf(1L, 2L)
+        assertEquals(live, reconcileSaved(live, live, emptySet(), publishedDuringCheck = true))
+        assertEquals(emptySet<Long>(), reconcileSaved(live, live, emptySet(), publishedDuringCheck = false))
+    }
     private fun shot(handle: Int, slot: Int = 1) = requireNotNull(makePhoto(
         handle, "DSC_$handle.JPG", 7_500_000, 5568, 3712, "20261226T174231", slot, 98
     ))
+
+    @Test fun cacheKeyRetainsTheExactLegacyEightFieldEncoding() {
+        val files = listOf(
+            shot(34),
+            shot(-1),
+            shot(1).copy(
+                storageId = Int.MIN_VALUE,
+                parentId = Int.MAX_VALUE,
+                id = 4294967295L,
+                name = "归片|测试 01.NEF",
+                size = Long.MAX_VALUE,
+                taken = "",
+                width = 0,
+                height = 1,
+                raw = true
+            ),
+            shot(2).copy(
+                storageId = 0,
+                parentId = 0,
+                id = 0L,
+                name = "",
+                size = 0L,
+                taken = "20261231T235959|01",
+                width = Int.MAX_VALUE,
+                height = 0
+            )
+        )
+        for (file in files) {
+            val legacy = with(file) {
+                listOf(storageId, parentId, id, name, size, taken, width, height).joinToString("|")
+            }
+            assertEquals(legacy, file.cacheKey())
+            assertArrayEquals(legacy.toByteArray(Charsets.UTF_8), file.cacheKey().toByteArray(Charsets.UTF_8))
+            assertEquals(file.cacheKey(), file.copy(raw = !file.raw).cacheKey())
+        }
+        assertEquals("1|98|34|DSC_34.JPG|7500000|20261226T174231|5568|3712", shot(34).cacheKey())
+    }
 
     @Test fun savedMarksCheck509FileSizesInTwoProviderQueries() {
         val calls = mutableListOf<Int>()

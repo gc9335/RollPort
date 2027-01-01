@@ -40,7 +40,7 @@ internal suspend fun reconcileAlbum(
 }
 
 internal fun Photo.cacheKey(): String =
-    listOf(storageId, parentId, id, name, size, taken, width, height).joinToString("|")
+    "$storageId|$parentId|$id|$name|$size|$taken|$width|$height"
 
 /** A present but truncated, pending or trashed media entry must not count as a download. */
 internal fun verifiedDownloads(
@@ -57,4 +57,14 @@ internal fun verifiedDownloads(
         }
     }
     return saved
+}
+
+/** A background query may finish after a new photo has been published. Only
+ * remove stale marks from the checked snapshot if no write raced that query. */
+internal fun reconcileSaved(
+    current: Set<Long>, checked: Set<Long>, found: Set<Long>, publishedDuringCheck: Boolean
+): Set<Long> {
+    val stale = if (publishedDuringCheck) emptySet() else checked - found
+    if (stale.isEmpty() && current.containsAll(found)) return current
+    return (current - stale) + found
 }

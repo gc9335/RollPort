@@ -12,6 +12,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -68,13 +69,25 @@ internal class RollController(private val app: Application) {
     private var currentAp: CameraHotspot? = null
     private var ignoredAp: android.net.Network? = null
     private var autoJoin: Job? = null
+    val options = RollPreferences(app.getSharedPreferences("roll_options", Application.MODE_PRIVATE), ::observeHotspots)
+
+    private fun observeHotspots(enabled: Boolean) {
+        if (enabled && inFront) {
+            observer.start()
+        } else {
+            observer.stop()
+            autoJoin?.cancel()
+            currentAp = null
+        }
+    }
+
     private val observer = HotspotObserver(app) { candidate ->
         currentAp = candidate
         autoJoin?.cancel()
         if (candidate != null && candidate.network != ignoredAp) {
             autoJoin = appScope.launch {
                 delay(850L)
-                if (inFront && active == null && connecting?.isActive != true &&
+                if (options.autoConnect && inFront && active == null && connecting?.isActive != true &&
                     state.value.phase in listOf(Phase.IDLE, Phase.ERROR) && !awaitingUsb &&
                     state.value.link != Link.BLE && state.value.wifiMode != WifiMode.STA) {
                     open(automatic = candidate)
@@ -83,6 +96,12 @@ internal class RollController(private val app: Application) {
         }
     }
     private var transfer: Job? = null
+    private var liveWatcher: Job? = null
+    private var liveTransfer: Job? = null
+    // Main-thread only. Retained across a transport reconnect, never persisted to another user session.
+    private var interrupted: ImportBatch? = null
+    private val journal = ImportJournal(app.noBackupFilesDir)
+    private var pendingCheck: Job? = null
     private var dismissResult: Job? = null
     @Volatile private var active: Session? = null
     private val disk = AlbumCache(app)
@@ -99,11 +118,14 @@ internal class RollController(private val app: Application) {
         val unverified = mutableSetOf<Int>()
         var catalogueVersion = 0L
         var reusedCatalogue: Map<Int, Photo?> = emptyMap()
+        // Replaced after a full read. Incremental inserts use the same stable Shot IDs.
+        var album = ShotIndex()
+        var listed: Set<Int> = emptySet()
 
         // Before staging or saving an original, confirm the precise cached object under the PTP lock.
-        fun verify(photo: Photo) {
+        fun verify(photo: Photo, force: Boolean = false) {
             val handle = photo.id.toInt()
-            if (handle !in unverified) return
+            if (!force && handle !in unverified) return
             val actual = try {
                 if (camera is PtpIp) camera.info(handle, photo, reusedCatalogue[handle xor 0x20000000])
                 else camera.info(handle)
@@ -116,6 +138,22 @@ internal class RollController(private val app: Application) {
             }
             unverified.remove(handle)
         }
+        // Mutex is FIFO. Yield again after acquiring it if a download overtook a queued
+        // tile, or a screenful of thumbnail requests can sit in front of the save tap.
+        suspend fun <T> browseRead(block: () -> T): T {
+            while (true) {
+                state.first { it.progress == null || active !== this }
+                io.lock()
+                try {
+                    currentCoroutineContext().ensureActive()
+                    if (active !== this) throw CancellationException("相机已断开")
+                    if (state.value.progress == null) return block()
+                } finally {
+                    io.unlock()
+                }
+            }
+        }
+
         val firstThumb = java.util.concurrent.atomic.AtomicBoolean(true)
         val firstPortrait = java.util.concurrent.atomic.AtomicBoolean(true)
         val files = Photos(app.cacheDir)
@@ -135,7 +173,9 @@ internal class RollController(private val app: Application) {
         // staging files from earlier processes, never an active preview or an exported photo.
         val started = System.currentTimeMillis()
         appScope.launch(Dispatchers.IO) {
-            val staged = Regex("""view[0-9]+\.jpg""")
+            store.discardAbandonedWrites()
+            ShareFiles.prune(app.cacheDir)
+            val staged = Regex("""view[0-9-]+\.jpg""")
             app.cacheDir.listFiles()?.filter { staged.matches(it.name) && it.isFile && it.lastModified() < started }
                 ?.forEach { it.delete() }
         }
@@ -147,11 +187,13 @@ internal class RollController(private val app: Application) {
     }
 
     private fun release() {
+        stopLive()
         autoJoin?.cancel()
         if (foregroundService || requestingService) CameraLinkService.stop(app)
         requestingService = false
         foregroundService = false
         savedCheck?.cancel()
+        pendingCheck?.cancel()
         awaitingUsb = false
         usbDeviceName = null
         connecting?.cancel()
@@ -171,6 +213,7 @@ internal class RollController(private val app: Application) {
     }
 
     fun disconnect() {
+        interrupted = null
         ignoredAp = currentAp?.network
         reset()
     }
@@ -312,7 +355,8 @@ internal class RollController(private val app: Application) {
                 withContext(Dispatchers.Main) {
                     ensureActive()
                     if (state.value.session != token || automatic != null &&
-                        (!inFront || automatic != currentAp || active != null || state.value.phase == Phase.CONNECTING)) {
+                        (!options.autoConnect || !inFront || automatic != currentAp ||
+                            active != null || state.value.phase == Phase.CONNECTING)) {
                         return@withContext
                     }
                     active = current
@@ -366,21 +410,35 @@ internal class RollController(private val app: Application) {
     }
 
     fun folderChanged() {
+        stopLive()
+        interrupted = null
+        pendingCheck?.cancel()
         savedCheck?.cancel()
         val destination = PhotoStore(app)
         store = destination
-        state.update { it.copy(saved = emptySet()) }
-        active?.let { checkSaved(it, destination) }
+        state.update { it.copy(saved = emptySet(), retryCount = 0) }
+        active?.let {
+            checkSaved(it, destination)
+            restorePending(it)
+        }
     }
 
-    private fun checkSaved(current: Session, destination: PhotoStore) {
+    private fun checkSaved(current: Session, destination: PhotoStore, knownOnly: Boolean = false) {
         savedCheck?.cancel()
         val snapshot = state.value
+        val revision = destination.revision
         savedCheck = appScope.launch(Dispatchers.IO) {
-            val existing = destination.savedInAlbum(current.camera.identity, snapshot.shots)
+            val existing = if (knownOnly) {
+                val marked = snapshot.shots.asSequence().flatMap { it.files(DownloadFormat.BOTH) }
+                    .filter { it.id in snapshot.saved }
+                destination.savedFiles(current.camera.identity, marked)
+            } else destination.savedInAlbum(current.camera.identity, snapshot.shots)
             ensureActive()
-            state.update { if (it.session == snapshot.session && store === destination)
-                it.copy(saved = it.saved + existing) else it }
+            state.update {
+                if (it.session != snapshot.session || active !== current || store !== destination) it
+                else it.copy(saved = reconcileSaved(it.saved, snapshot.saved, existing,
+                    publishedDuringCheck = revision != destination.revision))
+            }
         }
     }
 
@@ -393,7 +451,8 @@ internal class RollController(private val app: Application) {
         val started = SystemClock.elapsedRealtime()
         savedCheck?.cancel()
         warming?.cancel()
-        state.update { it.copy(listing = true, message = "") }
+        state.update { it.copy(listing = true, catalogueReady = false, catalogueBursts = emptyMap(),
+            retryCount = 0, message = "") }
         listing = appScope.launch(Dispatchers.IO) {
             val checkpoint = linkedMapOf<Int, Photo?>()
             try {
@@ -404,7 +463,7 @@ internal class RollController(private val app: Application) {
                 }
                 suspend fun read(id: Int): Photo? {
                     if (!readyToRead.value) readyToRead.first { it }
-                    return current.io.withLock {
+                    return current.browseRead {
                         try {
                             if (camera is PtpIp) camera.info(id, previous[id], previous[id xor 0x20000000])
                             else camera.info(id)
@@ -438,19 +497,27 @@ internal class RollController(private val app: Application) {
                 val seeded = HashSet<LocalDate>()
                 val upcoming = ArrayDeque<Shot>()
                 val hasDownloads = delta.pending.isNotEmpty() && store.hasRecords()
+                // During a first connection the grid can take several camera round trips
+                // to measure. Use that gap for at most two rows of compact JPEGs (1.5 MiB).
+                var openingSlots = if (previous.isEmpty() && delta.pending.size >= 64) 6 else 0
+                fun waitingForGrid() = inFront && !scrolling && current.firstThumb.get() &&
+                    current.requested.get() == 0 && state.value.progress == null
                 // Publish each resolved photo immediately. Only disk transactions are batched.
-                for (handle in delta.pending) {
-                    ensureActive()
-                    val photo = if (handle in delta.checked) delta.checked[handle] else read(handle)
+                delta.entries(::read).collect { (handle, photo) ->
                     ensureActive()
                     checkpoint[handle] = photo
                     if (photo != null) {
-                        album.add(photo)
+                        val added = album.add(photo)
                         val shots = album.snapshot()
                         state.update { if (it.session == session) it.copy(shots = shots) else it }
+                        if (!photo.raw && openingSlots > 0 && camera is PtpIp) {
+                            openingSlots--
+                            if (waitingForGrid()) current.browseRead {
+                                if (waitingForGrid()) camera.primeCompact(handle)
+                            }
+                        }
                         if (!photo.raw && delta.pending.size > 32) {
-                            val seed = shots.last().takeIf { it.cover === photo } ?: Shot(photo.id, photo)
-                            if (seed.date != null && seeded.add(seed.date)) upcoming.addLast(seed)
+                            if (added.date != null && seeded.add(added.date)) upcoming.addLast(added)
                         }
                         val destination = store
                         if (hasDownloads && destination.saved(identity, photo)) state.update {
@@ -460,20 +527,27 @@ internal class RollController(private val app: Application) {
                     if (checkpoint.size >= 32) {
                         disk.update(identity, emptySet(), checkpoint)
                         checkpoint.clear()
-                        if (!current.firstThumb.get() && upcoming.isNotEmpty() && idle(current)) {
-                            try {
-                                warmOne(current, upcoming.removeFirst(), waitForIdle = false)
-                            } catch (e: IOException) {
-                                if (camera is PtpIp && camera.isClosed) throw e
-                            }
+                    }
+                    if (upcoming.isNotEmpty() && idle(current) &&
+                        (seeded.size <= 3 || checkpoint.isEmpty()) && !current.firstThumb.get()) {
+                        try {
+                            warmOne(current, upcoming.removeFirst(), waitForIdle = false)
+                        } catch (e: IOException) {
+                            if (camera is PtpIp && camera.isClosed) throw e
                         }
                     }
                 }
                 disk.update(identity, emptySet(), checkpoint)
                 checkpoint.clear()
+                val catalogue = album.snapshot()
+                val groups = burstGroups(catalogue)
+                val listed = ids.toHashSet()
                 withContext(Dispatchers.Main) {
                     if (active !== current) return@withContext
-                    state.update { it.copy(listing = false) }
+                    current.album = album
+                    current.listed = listed
+                    state.update { it.copy(listing = false, catalogueReady = true, catalogueBursts = groups) }
+                    if (interrupted != null) offerRetry(current) else restorePending(current)
                     val shots = state.value.shots
                     val ms = SystemClock.elapsedRealtime() - started
                     log("读取完成 · ${shots.size} 张，其中 ${shots.count { it.paired }} 组双格式 · ${ms} ms")
@@ -493,6 +567,7 @@ internal class RollController(private val app: Application) {
                     if (current !== active) return@withContext
                     if (e is CameraResponse && e.code == 0x200f && camera is PtpIp &&
                         state.value.wifiMode == WifiMode.STA && !camera.isClosed) {
+                        stopLive()
                         log("STA 读卡限制 · ${e.message}")
                         state.update { it.copy(listing = false, message =
                             "已连接，但机身未开放整卡浏览。可切换至「连接至智能设备」使用相机热点。") }
@@ -511,16 +586,20 @@ internal class RollController(private val app: Application) {
     // visible album, scroll anchor and selection, then reconcile handles before warming again.
     fun setVisible(visible: Boolean) {
         inFront = visible
+        observeHotspots(options.autoConnect)
         if (!visible) {
             reportedBackground = false
-            observer.stop()
-            autoJoin?.cancel()
             readyToRead.value = foregroundService && restoring?.isActive != true
             return
         }
-        observer.start()
         keepConnected()
         val previous = active
+        // A user may have removed a local copy in the system gallery while we were away.
+        // Revalidate just the marked files, without touching the camera catalogue.
+        if (previous != null && state.value.saved.isNotEmpty() && !state.value.listing &&
+            transfer?.isCompleted != false && savedCheck?.isActive != true) {
+            checkSaved(previous, store, knownOnly = true)
+        }
         val remote = previous?.camera as? PtpIp
         if (remote == null || transfer?.isActive == true) {
             readyToRead.value = true
@@ -604,7 +683,7 @@ internal class RollController(private val app: Application) {
         val original = current.camera.knownOrientation(shot.cover.id.toInt()) ?: sourceHint
             ?: tagged?.takeIf { it != 1 }
             ?: if (image.width >= image.height) {
-                current.io.withLock { current.files.originalOrientation(current.camera, shot) }
+                current.browseRead { current.files.originalOrientation(current.camera, shot) }
             } else null
         val angle = previewOrientation(image.width, image.height, tagged, original)
         val preview = bytes.takeIf { dense && angle == 1 && it.isCompactPreviewOf(shot.cover) }
@@ -622,7 +701,7 @@ internal class RollController(private val app: Application) {
             known != null || tile.bitmap.height > tile.bitmap.width -> known
             localOnly -> return null
             else -> current.thumbnailSlots.withPermit {
-                current.io.withLock { current.files.originalOrientation(camera, shot) }
+                current.browseRead { current.files.originalOrientation(camera, shot) }
             }
         }
         // Mirror and 180-degree transforms leave the shape unchanged. The old
@@ -630,7 +709,7 @@ internal class RollController(private val app: Application) {
         if (angle != null && angle in 2..4) {
             if (localOnly) return null
             val bytes = current.thumbnailSlots.withPermit {
-                current.io.withLock { camera.thumbnail(shot.cover.id.toInt(), tile.compact) }
+                current.browseRead { camera.thumbnail(shot.cover.id.toInt(), tile.compact) }
             } ?: return null
             return decodeThumb(current, shot, bytes, tile.compact, angle)?.also {
                 disk.remember(camera.identity, shot.cover, it)
@@ -666,7 +745,9 @@ internal class RollController(private val app: Application) {
                 if (!disk.hasRoom()) return null
                 // One read may overlap the previous tile's JPEG encode. Queue behind
                 // that short read instead of sleeping 40 ms on every overlap.
-                if (waitForIdle) current.io.lock() else if (!current.io.tryLock()) return null
+                // The catalogue may already be reading the next entry. Queue one cover
+                // behind it and recheck foreground demand under the shared camera lock.
+                current.io.lock()
                 val bytes = try {
                     if (idle(current)) current.camera.thumbnail(handle, dense = true) ?: return null
                     else null
@@ -775,10 +856,12 @@ internal class RollController(private val app: Application) {
         String.format(Locale.ROOT, "%.1f MB / 2 GB", disk.bytes() / 1048576.0)
     }
 
-    private fun startWarmup(current: Session, shots: List<Shot>) {
+    private fun startWarmup(current: Session, shots: List<Shot>, afterCapture: Boolean = false) {
         warming?.cancel()
         warming = appScope.launch(Dispatchers.IO) {
             try {
+                // Avoid rebuilding the 2 GB cache inventory for every exposure in a burst.
+                if (afterCapture) delay(1200L)
                 fillCache(current, shots)
             } catch (e: Exception) {
                 if (isActive) withContext(Dispatchers.Main) {
@@ -810,8 +893,8 @@ internal class RollController(private val app: Application) {
                             delay(90)
                         }
                         currentCoroutineContext().ensureActive()
-                        current.io.withLock {
-                            if (active !== current || current.catalogueVersion != catalogueVersion) return@withLock null
+                        current.browseRead {
+                            if (current.catalogueVersion != catalogueVersion) return@browseRead null
                             current.verify(photo)
                             camera.part(handle, offset, size)
                         }
@@ -864,7 +947,9 @@ internal class RollController(private val app: Application) {
                     }
                     // Let the viewport settle before upgrading a compact image.
                     if (local != null) delay(240)
-                    else if (scrolling || !current.firstThumb.get()) delay(if (dense) 80 else 48)
+                    else if (scrolling || !state.value.listing && !current.firstThumb.get()) {
+                        delay(if (dense) 80 else 48)
+                    }
                     // Limit whole in-flight images (including decode/encode), not just socket reads.
                     var prefix: ByteArray? = null
                     var catalogueVersion = 0L
@@ -873,7 +958,7 @@ internal class RollController(private val app: Application) {
                         disk.remember(camera.identity, photo, tile)
                     }
                     val normal = current.thumbnailSlots.withPermit {
-                        val bytes = current.io.withLock {
+                        val bytes = current.browseRead {
                             camera.visibleThumbnail(photo, compact).also { result ->
                                 if (result == null && local == null && camera is PtpIp &&
                                     !photo.raw && photo.size in LARGE_GRID_JPEG) {
@@ -902,15 +987,55 @@ internal class RollController(private val app: Application) {
         }
     }
 
+    /** Only the settled detail page requests this. Never prefetch RAW or a whole album. */
+    suspend fun prefetch(shot: Shot) {
+        if (!options.prefetchJpeg) return
+        val current = active ?: return
+        val camera = current.camera as? PtpIp ?: return
+        val photo = shot.jpeg ?: return
+        if (photo.size !in 1L..VisibleJpeg.MAX_SIZE || photo.id in state.value.saved) return
+        delay(1500)
+        withContext(Dispatchers.IO) {
+            if (!disk.hasTemporarySpace(photo.size)) return@withContext
+            fun eligible(): Boolean = current === active && inFront && options.prefetchJpeg && readyToRead.value &&
+                state.value.let { !it.listing && it.progress == null && photo.id !in it.saved }
+            try {
+                while (eligible()) {
+                    ensureActive()
+                    if (current.requested.get() != 0 || !current.io.tryLock()) {
+                        delay(85)
+                        continue
+                    }
+                    try {
+                        ensureActive()
+                        if (!eligible() || !camera.canReadRanges) break
+                        current.verify(photo)
+                        if (!current.files.prefetchBlock(camera, photo)) break
+                    } finally {
+                        current.io.unlock()
+                    }
+                    delay(12)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Refusal of a speculative read must not take down a usable preview.
+                if (camera.isClosed) withContext(Dispatchers.Main) {
+                    if (active === current && transfer?.isActive != true) restore(current, camera)
+                }
+            }
+        }
+    }
+
     suspend fun preview(shot: Shot): Preview {
         val current = active ?: return Preview(null)
         return media(current, Preview(null)) {
             val owner = currentCoroutineContext().job
             val started = SystemClock.elapsedRealtime()
-            val result = current.io.withLock {
+            val result = current.browseRead {
                 current.verify(shot.cover)
                 owner.ensureActive()
-                current.files.preview(current.camera, shot) { owner.ensureActive() }
+                current.files.preview(current.camera, shot, store) { owner.ensureActive() }
             }
             result.bitmap?.let {
                 val kind = if (result.isThumbnail) "预览" else "原图"
@@ -945,7 +1070,7 @@ internal class RollController(private val app: Application) {
                     session.verify(shot.cover)
                     // A RAW-only shot must still be saved even if there is no embedded JPEG.
                     if (raw != null && !overlapRaw) saveRaw(raw)
-                    session.files.forFrame(session.camera, shot) { owner.ensureActive() }
+                    session.files.forFrame(session.camera, shot, destination) { owner.ensureActive() }
                 }
                 // Once the JPEG pixels are local the camera is free to read the paired NEF.
                 // Keep the JPEG pending until the NEF has been verified and published.
@@ -982,92 +1107,480 @@ internal class RollController(private val app: Application) {
         }
     }
 
-    fun save(ids: List<Long>, format: DownloadFormat) {
-        val current = active ?: return
-        if (transfer?.isActive == true) return
-        val wanted = ids.toSet()
-        val selected = state.value.shots.filter { it.id in wanted }
-        val queue = downloadQueue(selected, format)
-        if (queue.isEmpty()) return
-        val publication = buildMap {
-            for (shot in selected) {
-                if (!shot.paired) continue
-                for (file in shot.files(format)) if (file.staAlias) put(file.id, shot.publication(file))
+    fun shareFailed(error: Exception) {
+        if (state.value.progress == null) showResult("分享失败 · " + reason(error))
+    }
+
+    /** Prepare, then return to the foreground activity for Android's chooser. No MediaStore insert. */
+    suspend fun prepareShare(
+        shots: List<Shot>, spec: FrameSpec? = null, info: CaptureInfo = CaptureInfo(),
+        picked: android.net.Uri? = null, onProgress: (Int) -> Unit = {}
+    ): android.content.Intent = coroutineScope {
+        requireTransfer(transfer?.isCompleted != false && restoring?.isActive != true, "请等待当前任务结束")
+        requireTransfer(if (picked != null) shots.isEmpty() && spec != null else shots.isNotEmpty(), "请选择照片")
+        requireTransfer(spec != null || shots.all { it.jpeg != null }, "请选择有 JPG 的照片")
+        val session = active
+        if (picked == null && session == null) throw IOException("请先连接相机")
+        val total = shots.size.coerceAtLeast(1)
+        val task = currentCoroutineContext().job
+        val token = state.value.session
+        val destination = store
+        val output = ShareFiles(app)
+        var ready = false
+        transfer = task
+        dismissResult?.cancel()
+        val totalBytes = if (spec == null) shots.sumOf { it.cover.size } else 0L
+        var completedBytes = 0L
+        var lastReport = 0L
+        fun report(done: Int, currentBytes: Long = 0L) {
+            if (picked == null) state.update {
+                if (it.session == token) it.copy(message = "", progress =
+                    Progress(done, total, "", completedBytes + currentBytes, totalBytes, 0.0, sharing = true)) else it
             }
         }
-        dismissResult?.cancel()
-        val total = queue.sumOf { it.size }
-        val destination = store
-        val first = publication[queue.first().id] ?: queue.first()
-        state.update { it.copy(progress = Progress(0, queue.size, first.name, 0, total, 0.0), message = "") }
-        transfer = appScope.launch(Dispatchers.IO) {
-            var complete = 0
-            val written = mutableSetOf<Long>()
-            var bytes = 0L
-            var fromCamera = 0L
-            val started = SystemClock.elapsedRealtime()
-            val token = state.value.session
-            var last = 0L
-            try {
-                current.io.withLock {
-                    // One camera reader. While Android indexes a completed file, start
-                    // reading the next one. SAF providers retain their serial behavior.
-                    downloadInOrder(queue, overlap = destination.folder.tree == null) { index, photo, ready ->
-                        val owner = currentCoroutineContext().job
-                        owner.ensureActive()
-                        val start = bytes
-                        bytes += photo.size
-                        if (!destination.saved(current.camera.identity, photo)) {
+        report(0)
+        try {
+            val chooser = withContext(Dispatchers.IO) {
+                ShareFiles.prune(app.cacheDir)
+                for (index in 0 until total) {
+                    ensureActive()
+                    val shot = shots.getOrNull(index)
+                    val stem = shot?.let { it.publication(it.cover).name.substringBeforeLast('.') } ?: "RollPort"
+                    val file = output.next(stem, framed = spec != null)
+                    if (spec == null) {
+                        val photo = requireNotNull(shot?.jpeg)
+                        val current = requireNotNull(session)
+                        current.io.withLock {
+                            ensureActive()
                             current.verify(photo)
-                            val cached = current.files.isCached(photo)
-                            val previous = fromCamera
-                            if (!cached) fromCamera += photo.size
-                            val published = publication[photo.id] ?: photo
-                            destination.save(current.camera.identity, photo, published, ready) { out ->
-                                current.files.writeOriginal(current.camera, photo, out) { received ->
-                                    owner.ensureActive()
-                                    val now = SystemClock.elapsedRealtime()
-                                    if (now - last >= 100 || received == photo.size) {
-                                        last = now
-                                        val speed = (previous + if (cached) 0L else received) * 1000.0 /
-                                            (now - started).coerceAtLeast(1) / 1_000_000
-                                        state.update {
-                                            if (it.session != token) it else it.copy(progress =
-                                                Progress(index, queue.size, published.name, start + received, total, speed))
-                                        }
-                                    }
+                            val cached = current.files.cachedBytes(current.camera, photo)
+                            requireTransfer(cached == photo.size || disk.hasTemporarySpace(photo.size),
+                                "分享所需的手机空间不足")
+                            val source = current.files.original(current.camera, photo, destination, { bytes ->
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - lastReport >= 100L) {
+                                    lastReport = now
+                                    report(index, bytes)
                                 }
-                                owner.ensureActive()
+                            }) { task.ensureActive() }
+                            output.addOriginal(source, file, photo.size)
+                            completedBytes += photo.size
+                        }
+                    } else {
+                        val pixels = if (picked != null) pickedPixels(app, picked) else {
+                            val current = requireNotNull(session)
+                            val item = requireNotNull(shot)
+                            current.io.withLock {
+                                ensureActive()
+                                current.verify(item.cover)
+                                current.files.forFrame(current.camera, item, destination) { task.ensureActive() }
                             }
-                            written.add(photo.id)
-                        } else ready()
-                        complete++
-                        state.update { if (it.session != token) it else it.copy(saved = it.saved + photo.id) }
+                        }
+                        val metadata = if (total > 1) pixels.info else pixels.info.withFallback(info)
+                        renderFrame(app, pixels, spec, metadata, shot) { image ->
+                            file.outputStream().use { stream ->
+                                requireTransfer(image.compress(Bitmap.CompressFormat.JPEG, 96, stream), "无法编码 JPG")
+                            }
+                        }
+                    }
+                    ensureActive()
+                    withContext(Dispatchers.Main) {
+                        report(index + 1)
+                        onProgress(index + 1)
                     }
                 }
+                output.chooser()
+            }
+            ensureActive()
+            ready = true
+            chooser
+        } finally {
+            if (!ready) appScope.launch(Dispatchers.IO) { output.cancel() }
+            if (transfer === task && token == state.value.session) {
+                state.update { if (it.progress?.sharing == true) it.copy(progress = null) else it }
+                val remote = session?.camera as? PtpIp
+                if (session != null && active === session && remote?.isClosed == true) {
+                    appScope.launch {
+                        task.join()
+                        if (active === session && transfer === task) restore(session, remote)
+                    }
+                }
+            }
+        }
+    }
+
+    private fun canQueueOriginals(): Boolean =
+        state.value.catalogueReady && !state.value.listing && restoring?.isActive != true &&
+            transfer?.isCompleted != false && interrupted == null && pendingCheck?.isActive != true
+
+    suspend fun planAllNef(): NefPlan {
+        val current = active ?: throw IOException("请先连接相机")
+        val destination = store
+        pendingCheck?.join()
+        requireTransfer(canQueueOriginals(), "请先完成当前任务")
+        // The user may have taken more photos without enabling automatic import.
+        val listed = current.listed
+        val changed = withContext(Dispatchers.IO) {
+            current.browseRead { current.camera.liveHandles().toHashSet() != listed }
+        }
+        if (changed && active === current && canQueueOriginals()) {
+            refresh()
+            listing?.join()
+            pendingCheck?.join()
+        }
+        requireTransfer(active === current && store === destination && canQueueOriginals(),
+            "相机或保存任务已变化，请重新核对")
+        val snapshot = state.value
+        val plan = withContext(Dispatchers.IO) {
+            val saved = destination.savedFiles(current.camera.identity, snapshot.shots.asSequence().mapNotNull { it.nef() })
+            planNef(snapshot.session, current.camera.identity, destination.folder.tree?.toString(),
+                destination.folder.label, snapshot.shots, saved)
+        }
+        requireTransfer(active === current && store === destination && state.value.shots === snapshot.shots,
+            "照片或目录已变化，请重新核对")
+        return plan
+    }
+
+    fun saveAllNef(plan: NefPlan) {
+        val current = active ?: return
+        val batch = plan.batch ?: return
+        val snapshot = state.value
+        // The plan was built on the exact immutable snapshot. No full-card scan on the UI thread.
+        if (!canQueueOriginals() || plan.session != snapshot.session || plan.source !== snapshot.shots ||
+            !batch.targets(current.camera.identity, store.folder.tree?.toString())) {
+            state.update { it.copy(message = "照片或任务已变化，请重新核对要补存的 NEF") }
+            return
+        }
+        startTransfer(current, batch, retry = false)
+    }
+
+    private fun stopLive() {
+        liveWatcher?.cancel()
+        if (state.value.liveMode != LiveMode.OFF || state.value.liveStarting) {
+            state.update { it.copy(liveMode = LiveMode.OFF, liveStarting = false) }
+        }
+    }
+
+    fun setLiveMode(mode: LiveMode) {
+        if (mode == LiveMode.OFF) {
+            stopLive()
+            if (transfer === liveTransfer && liveTransfer?.isActive == true) cancel()
+            return
+        }
+        val current = active ?: return
+        if (!canQueueOriginals() || state.value.liveStarting) {
+            state.update { it.copy(message = "请先完成当前任务，再开启边拍边传") }
+            return
+        }
+        stopLive()
+        val previousWatcher = liveWatcher
+        state.update { it.copy(liveStarting = true, liveMode = mode, message = "") }
+        liveWatcher = appScope.launch {
+            try {
+                previousWatcher?.join()
+                val initial = withContext(Dispatchers.IO) {
+                    current.browseRead { current.camera.liveHandles().toHashSet() }
+                }
+                requireTransfer(active === current && initial.containsAll(current.listed),
+                    "存储卡已变化，请先刷新相册")
+                val inbox = LiveInbox(initial, mode)
+                val anchor = state.value.shots.firstOrNull()?.cover
+                state.update { it.copy(liveStarting = false) }
+                log("边拍边传 · ${if (mode == LiveMode.BOTH) "JPG + NEF" else "JPG"} · 只接收新拍照片")
+                watchCaptures(inbox, anchor)
+            } catch (e: Exception) {
+                if (!isActive) return@launch
+                val message = "边拍边传已停止 · ${reason(e)}"
+                log(message)
+                state.update { it.copy(liveStarting = false, liveMode = LiveMode.OFF, message = message) }
+                val session = active ?: return@launch
+                val camera = session.camera as? PtpIp
+                if (camera?.isClosed == true) restore(session, camera)
+            }
+        }
+    }
+
+    private suspend fun watchCaptures(inbox: LiveInbox, anchor: Photo?) {
+        var previous: Session? = null
+        var lastIds: IntArray? = null
+        var lastListed: Set<Int>? = null
+        var revision = -1L
+        var nextPoll = 0L
+        var failures = 0
+        val unknown = mutableMapOf<Int, Int>()
+        while (true) {
+            // Collapse bursts of notifications. USB and some STA bodies send no object events.
+            delay(320)
+            val current = active ?: return
+            if (!readyToRead.value || !canQueueOriginals()) continue
+            val camera = current.camera
+            val now = SystemClock.elapsedRealtime()
+            if (previous === current && revision == camera.mediaRevision && now < nextPoll) continue
+            revision = camera.mediaRevision
+            nextPoll = now + if (inFront) 2500L else 4500L
+            try {
+                val snapshot = current.album
+                val listed = current.listed
+                val ids = withContext(Dispatchers.IO) { current.browseRead { camera.liveHandles() } }
+                val unchanged = previous === current && listed === lastListed &&
+                    unknown.isEmpty() && ids.contentEquals(lastIds)
+                if (unchanged && !inbox.hasPending) continue
+                val additions = if (unchanged) emptyMap() else withContext(Dispatchers.IO) {
+                    val handles = ids.toHashSet()
+                    inbox.observe(handles, now)
+                    val added = handles.filter { it !in listed }
+                    if ((previous !== current || added.isNotEmpty()) && anchor != null) {
+                        current.browseRead { current.verify(anchor, force = true) }
+                    }
+                    val updates = linkedMapOf<Int, Photo?>()
+                    for (id in added) {
+                        val photo = current.browseRead { camera.info(id) }
+                        // A body may advertise a file before its size or header is readable.
+                        if (photo == null && (unknown[id] ?: 0) < 4) {
+                            unknown[id] = (unknown[id] ?: 0) + 1
+                            continue
+                        }
+                        unknown.remove(id)
+                        updates[id] = photo
+                    }
+                    updates
+                }
+                if (current !== active || snapshot !== current.album || !canQueueOriginals()) {
+                    nextPoll = 0
+                    continue
+                }
+                if (additions.isNotEmpty()) {
+                    // Finish an in-memory index mutation together with its handle set, even
+                    // if the mode changes mid-update. Saving and camera I/O remain cancellable.
+                    withContext(NonCancellable) {
+                        val (latest, groups, updated) = withContext(Dispatchers.Default) {
+                            for (photo in additions.values) if (photo != null) snapshot.add(photo)
+                            val shots = snapshot.snapshot()
+                            Triple(shots, burstGroups(shots), listed + additions.keys)
+                        }
+                        if (current === active && snapshot === current.album && !state.value.listing) {
+                            current.listed = updated
+                            state.update { it.copy(shots = latest, catalogueBursts = groups) }
+                        }
+                    }
+                    currentCoroutineContext().ensureActive()
+                    if (current !== active || snapshot !== current.album || state.value.listing) continue
+                    inbox.resolved(additions)
+                    // A file the camera is still writing must be eligible for a later full refresh.
+                    withContext(Dispatchers.IO) {
+                        disk.update(camera.identity, emptySet(), additions.filterValues { it != null })
+                    }
+                    if (active === current && snapshot === current.album && !state.value.listing) {
+                        startWarmup(current, state.value.shots, afterCapture = true)
+                    }
+                }
+                if (current !== active || snapshot !== current.album || !canQueueOriginals()) continue
+                previous = current
+                lastIds = ids
+                lastListed = current.listed
+                failures = 0
+                if (!inbox.hasPending) continue
+                val shots = state.value.shots
+                val folder = store.folder.tree?.toString()
+                val batch = withContext(Dispatchers.Default) { inbox.next(camera.identity, folder, shots, now) }
+                if (batch != null && current === active && canQueueOriginals() && shots === state.value.shots) {
+                    startTransfer(current, batch, retry = false, automatic = true)
+                    inbox.submitted(batch)
+                }
+            } catch (e: IOException) {
+                if (e is CameraResponse && e.code in setOf(0x2019, 0x2009) && ++failures < 5) {
+                    nextPoll = 0L
+                    continue
+                }
+                if (camera !is PtpIp || !camera.isClosed) throw e
+                if (active === current) restore(current, camera)
+            }
+        }
+    }
+
+    fun save(ids: List<Long>, format: DownloadFormat) {
+        val current = active ?: return
+        if (transfer?.isCompleted == false || restoring?.isActive == true) return
+        val wanted = ids.toHashSet()
+        val selected = state.value.shots.filter { it.id in wanted }
+        val batch = ImportBatch.create(current.camera.identity, store.folder.tree?.toString(), selected, format)
+            ?: return
+        startTransfer(current, batch, retry = false)
+    }
+
+    // Wait for the full catalogue. A name or camera handle alone is never a match.
+    private fun restorePending(current: Session) {
+        pendingCheck?.cancel()
+        if (state.value.listing || transfer?.isActive == true) return
+        val destination = store
+        val shots = state.value.shots
+        val revision = journal.version
+        pendingCheck = appScope.launch {
+            val candidate = try {
+                withContext(Dispatchers.IO) {
+                    val batch = journal.read() ?: return@withContext null
+                    if (!batch.matches(current.camera.identity, destination.folder.tree?.toString(), shots))
+                        return@withContext null
+                    val saved = destination.savedFiles(batch.camera, batch.files.asSequence())
+                    batch.without(saved).also { if (it == null) journal.clear(revision) }
+                }
+            } catch (_: IOException) {
+                log("无法读取上次保存记录")
+                null
+            } ?: return@launch
+            if (active !== current || destination !== store || revision != journal.version ||
+                state.value.listing || transfer?.isActive == true) return@launch
+            interrupted = candidate
+            offerRetry(current)
+        }
+    }
+
+    private fun clearPending() {
+        pendingCheck?.cancel()
+        val revision = journal.begin()
+        appScope.launch(Dispatchers.IO) { journal.clear(revision) }
+    }
+
+    fun discardRetry() {
+        if (interrupted == null) return
+        clearPending()
+        interrupted = null
+        state.update { it.copy(retryCount = 0, message = "") }
+    }
+
+    private fun offerRetry(current: Session) {
+        val batch = interrupted ?: return
+        if (active !== current || state.value.listing) return
+        if (!batch.matches(current.camera.identity, store.folder.tree?.toString(), state.value.shots)) {
+            interrupted = null
+            state.update { it.copy(retryCount = 0, message = "相机、目录或照片已变化，请重新选片") }
+            return
+        }
+        val detail = if (batch.files.size == 1) {
+            batch.published(batch.files.single()).name
+        } else {
+            val groups = batch.shotsWritten(batch.files.mapTo(hashSetOf()) { it.id })
+            "上次有 $groups 张照片未存完"
+        }
+        state.update { it.copy(retryCount = batch.files.size, message = it.message.ifBlank { detail }) }
+    }
+
+    fun retryTransfer() {
+        val current = active ?: return
+        if (transfer?.isCompleted == false || restoring?.isActive == true || state.value.listing) return
+        offerRetry(current)
+        interrupted?.let { startTransfer(current, it, retry = true) }
+    }
+
+    private fun startTransfer(current: Session, batch: ImportBatch, retry: Boolean, automatic: Boolean = false) {
+        dismissResult?.cancel()
+        pendingCheck?.cancel()
+        val revision = journal.begin()
+        interrupted = null
+        val destination = store
+        val token = state.value.session
+        val first = batch.published(batch.files.first())
+        state.update { it.copy(progress = Progress(0, batch.files.size, first.name, 0, 0, 0.0),
+            retryCount = 0, message = "") }
+        transfer = appScope.launch(Dispatchers.IO) {
+            var work = batch
+            val written = ConcurrentHashMap.newKeySet<Long>()
+            var bytes = 0L
+            var fromCamera = 0L
+            var last = 0L
+            try {
+                val started = SystemClock.elapsedRealtime()
+                current.io.withLock {
+                    // Recheck the actual destination, even after a reconnect. Exclude
+                    // published files from the byte denominator and from camera reads.
+                    val existing = if (batch.files.size <= 8) {
+                        batch.files.mapNotNullTo(hashSetOf()) {
+                            ensureActive()
+                            if (destination.saved(batch.camera, it)) it.id else null
+                        }
+                    } else destination.savedFiles(batch.camera, batch.files.asSequence())
+                    ensureActive()
+                    if (existing.isNotEmpty()) state.update {
+                        if (it.session == token && destination === store) it.copy(saved = it.saved + existing) else it
+                    }
+                    work = batch.without(existing) ?: return@withLock
+                    journal.write(revision, work)
+                    ensureActive()
+                    val queue = work.files
+                    val total = queue.sumOf { it.size }
+                    val begin = work.published(queue.first())
+                    state.update { if (it.session != token) it else it.copy(progress =
+                        Progress(0, queue.size, begin.name, 0, total, 0.0)) }
+                    // Keep PTP serial. Android may index the last finished file during the next read.
+                    downloadInOrder(queue, overlap = destination.folder.tree == null) { _, photo, ready ->
+                        val owner = currentCoroutineContext().job
+                        owner.ensureActive()
+                        current.verify(photo, force = retry || automatic)
+                        val start = bytes
+                        bytes += photo.size
+                        val cached = current.files.cachedBytes(current.camera, photo)
+                        val previous = fromCamera
+                        fromCamera += photo.size - cached
+                        val published = work.published(photo)
+                        destination.save(batch.camera, photo, published, ready) { out ->
+                            current.files.writeOriginal(current.camera, photo, out,
+                                rememberJpeg = destination.folder.tree == null) { received ->
+                                owner.ensureActive()
+                                val now = SystemClock.elapsedRealtime()
+                                if (now - last >= 100 || received == photo.size) {
+                                    last = now
+                                    val speed = (previous + (received - cached).coerceAtLeast(0L)) * 1000.0 /
+                                        (now - started).coerceAtLeast(1) / 1_000_000
+                                    state.update {
+                                        if (it.session != token) it else it.copy(progress =
+                                            Progress(written.size, queue.size, published.name, start + received, total, speed))
+                                    }
+                                }
+                            }
+                            owner.ensureActive()
+                        }
+                        written.add(photo.id)
+                        state.update { if (it.session != token || store !== destination) it
+                            else it.copy(saved = it.saved + photo.id) }
+                    }
+                }
+                journal.clear(revision)
                 withContext(Dispatchers.Main) {
+                    if (active !== current) return@withContext
                     val seconds = (SystemClock.elapsedRealtime() - started).coerceAtLeast(1) / 1000.0
                     val rate = if (fromCamera == 0L) "" else
                         String.format(Locale.US, " · %.1f MB/s", fromCamera / seconds / 1_000_000)
-                    val count = selected.count { shot -> shot.files(format).any { it.id in written } }
-                    val message = when (count) {
+                    val suffix = if (state.value.liveMode == LiveMode.OFF) " · 可断开" else ""
+                    val message = when (val count = batch.shotsWritten(written)) {
                         0 -> "已在相册"
-                        1 -> "已保存"
-                        else -> "已保存 $count 张"
+                        1 -> "已保存$suffix"
+                        else -> "已保存 $count 张$suffix"
                     }
-                    showResult(message, "已写入 ${written.size} 个文件，跳过 ${complete - written.size} 个$rate")
+                    if (automatic) {
+                        log("边拍边传 · 新存 ${written.size} 个文件$rate")
+                        state.update { it.copy(progress = null, message = "") }
+                    } else showResult(message, "已写入 ${written.size} 个文件，跳过 ${batch.files.size - written.size} 个$rate")
                 }
             } catch (e: Exception) {
+                val job = currentCoroutineContext().job
                 if (isActive) withContext(Dispatchers.Main) {
-                    val message = "已完成 $complete/${queue.size} · ${reason(e)}"
-                    if (current.camera is PtpIp && current.camera.isClosed) error(message)
-                    else {
-                        log(message)
-                        state.update { it.copy(progress = null, message = message) }
+                    if (active !== current) return@withContext
+                    stopLive()
+                    if (store === destination) interrupted = work.without(written)
+                    val message = "已完成 ${written.size}/${work.files.size} · ${reason(e)}"
+                    log(message)
+                    val remote = (current.camera as? PtpIp)?.takeIf { it.isClosed }
+                    state.update { it.copy(progress = null, message = if (remote == null) message else "正在恢复相机连接…") }
+                    if (remote == null) offerRetry(current)
+                    else appScope.launch {
+                        // The transport can only be replaced once all publications have settled.
+                        job.join()
+                        if (active === current && transfer === job) restore(current, remote)
                     }
                 }
             }
         }
+        liveTransfer = if (automatic) transfer else null
     }
 
     private fun showResult(message: String, detail: String = message) {
@@ -1083,14 +1596,20 @@ internal class RollController(private val app: Application) {
     fun cancel() {
         val job = transfer ?: return
         if (!job.isActive) return
+        if (job === liveTransfer) stopLive()
         val session = active
+        val sharing = state.value.progress?.sharing == true
+        if (!sharing) clearPending()
         job.cancel()
         state.update { it.copy(message = "正在取消…") }
         appScope.launch {
             job.join()
             if (active === session && transfer === job) {
-                if ((session?.camera as? PtpIp)?.isClosed == true) error("已取消传输，请重新连接相机")
-                else showResult("已取消，已保存的原片保留")
+                val remote = session?.camera as? PtpIp
+                if (session != null && remote?.isClosed == true) {
+                    state.update { it.copy(progress = null, message = "已取消，正在恢复相机连接…") }
+                    restore(session, remote)
+                } else showResult(if (sharing) "已取消分享" else "已取消，已保存的原片保留")
             }
         }
     }

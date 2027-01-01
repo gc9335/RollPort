@@ -14,6 +14,7 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.runtime.Composable
@@ -55,23 +56,25 @@ private fun wave(fraction: Float): Float = sin(PI * fraction.coerceIn(0f, 1f)).t
  */
 @Composable
 internal fun LinkGlyph(link: Link, color: Color, active: Boolean, modifier: Modifier) {
+    val reduceMotion = LocalReduceMotion.current
     val pulse = remember { Animatable(1f) }
     var wasActive by remember { mutableStateOf(active) }
     val blePath = remember { Path() }
 
-    LaunchedEffect(active) {
-        if (active && !wasActive) {
+    LaunchedEffect(active, reduceMotion) {
+        val trigger = active && !wasActive && !reduceMotion
+        wasActive = active
+        if (trigger) {
             pulse.snapTo(0f)
-            pulse.animateTo(1f, tween(520, easing = FastOutSlowInEasing))
-        } else if (!active) {
+            pulse.animateTo(1f, tween(260, easing = FastOutSlowInEasing))
+        } else {
             pulse.snapTo(1f)
         }
-        wasActive = active
     }
 
     Canvas(modifier) {
         val raw = pulse.value
-        val animating = active && raw < 0.999f
+        val animating = active && !reduceMotion && raw < 0.999f
         val p = if (animating) raw else -1f
         val dim = size.minDimension
         val center = this.center
@@ -107,9 +110,13 @@ internal fun ConnectionScene(
     modifier: Modifier = Modifier,
     body: ZBody = ZBody.Z30
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val touch = remember { MutableInteractionSource() }
-    val sweep = remember { Animatable(0f) }
-    var previous by remember { mutableStateOf(link) }
+    val pressed by touch.collectIsPressedAsState()
+    val sweep = remember { Animatable(1f) }
+    var entered by remember { mutableStateOf(false) }
+    var previousLink by remember { mutableStateOf(link) }
+    var previousBody by remember { mutableStateOf(body) }
     var direction by remember { mutableFloatStateOf(1f) }
     val z30LensPlane = remember {
         Path().apply { addOval(Rect(490f, 423f, 650f, 597f)) }
@@ -118,23 +125,44 @@ internal fun ConnectionScene(
         Path().apply { addOval(Rect(405f, 325f, 685f, 625f)) }
     }
 
-    // 首次进屏一次轻柔入场镀膜扫光
-    LaunchedEffect(Unit) {
-        sweep.animateTo(1f, tween(740, delayMillis = 120, easing = LinearOutSlowInEasing))
-    }
+    LaunchedEffect(link, body, connecting, pressed, reduceMotion) {
+        val linkChanged = previousLink != link
+        val bodyChanged = previousBody != body
+        val firstEnter = !entered
+        if (linkChanged) {
+            direction = if (link.ordinal > previousLink.ordinal) 1f else -1f
+        } else if (bodyChanged) {
+            direction = if (body.ordinal >= previousBody.ordinal) 1f else -1f
+        } else if (firstEnter) {
+            direction = 1f
+        }
+        entered = true
+        previousLink = link
+        previousBody = body
 
-    // 切换连接方式时按方向划过镜片
-    LaunchedEffect(link) {
-        if (previous != link) {
-            direction = if (link.ordinal > previous.ordinal) 1f else -1f
-            previous = link
-            sweep.snapTo(0f)
-            sweep.animateTo(1f, tween(600, easing = LinearOutSlowInEasing))
+        if (reduceMotion || connecting || pressed) {
+            sweep.snapTo(1f)
+            return@LaunchedEffect
+        }
+
+        when {
+            linkChanged -> {
+                sweep.snapTo(0f)
+                sweep.animateTo(1f, tween(320, easing = LinearOutSlowInEasing))
+            }
+            bodyChanged -> {
+                sweep.snapTo(0f)
+                sweep.animateTo(1f, tween(360, easing = LinearOutSlowInEasing))
+            }
+            firstEnter -> {
+                sweep.snapTo(0f)
+                sweep.animateTo(1f, tween(440, delayMillis = 80, easing = LinearOutSlowInEasing))
+            }
         }
     }
 
-    // 仅连接中启用柔和低频镜片呼吸，待机彻底静止不空转
-    val connectBreath: State<Float>? = if (connecting) {
+    // 仅连接中启用柔和低频镜片呼吸，待机与减弱动效彻底静止不空转
+    val connectBreath: State<Float>? = if (connecting && !reduceMotion) {
         rememberInfiniteTransition(label = "lens breath").animateFloat(
             initialValue = 0f,
             targetValue = 1f,
@@ -162,7 +190,7 @@ internal fun ConnectionScene(
     Box(modifier.clickable(touch, indication = null, enabled = !connecting, role = Role.Button, onClick = onConnect)) {
         Crossfade(
             targetState = body,
-            animationSpec = tween(220, easing = FastOutSlowInEasing),
+            animationSpec = tween(if (reduceMotion) 0 else 180, easing = FastOutSlowInEasing),
             label = "camera body crossfade",
             modifier = Modifier.fillMaxSize()
         ) { currentBody ->
@@ -175,21 +203,31 @@ internal fun ConnectionScene(
         }
         // 机身保持静止；Z 30 使用精确镜片与指示灯坐标，其余机型使用柔和居中镀膜光感避免错位出界。
         Canvas(Modifier.matchParentSize()) {
+            if (reduceMotion || pressed) return@Canvas
             val p = sweep.value
             val finger = drag.value.coerceIn(-1f, 1f)
             val breathPhase = connectBreath?.value ?: -1f
-            val breathWave = if (breathPhase >= 0f) wave(breathPhase) else 0f
 
-            val sweepGlow = if (p < 0.999f) wave(p) else 0f
-            val glow = maxOf(sweepGlow, abs(finger) * 0.52f, breathWave * 0.42f)
+            val glow: Float
+            val travel: Float
+            when {
+                p < 0.999f -> {
+                    glow = wave(p)
+                    travel = direction * (p * 2f - 1f)
+                }
+                abs(finger) > 0.015f -> {
+                    glow = abs(finger) * 0.48f
+                    travel = -finger
+                }
+                breathPhase >= 0f -> {
+                    glow = wave(breathPhase) * 0.38f
+                    travel = (breathPhase * 2f - 1f) * 0.65f
+                }
+                else -> return@Canvas
+            }
             if (glow < 0.004f) return@Canvas
 
             val scale = minOf(size.width / 1200f, size.height / 923f)
-            val travel = when {
-                p < 0.999f -> direction * (p * 2f - 1f)
-                abs(finger) > 0.004f -> -finger
-                else -> (breathPhase * 2f - 1f) * 0.65f
-            }
 
             translate((size.width - 1200f * scale) / 2f, (size.height - 923f * scale) / 2f) {
                 scale(scale, scale, Offset.Zero) {

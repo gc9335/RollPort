@@ -21,9 +21,15 @@ import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import androidx.core.content.IntentCompat
 import studio.rollport.ui.RollApp
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.MainScope
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 
 class MainActivity : ComponentActivity(), RollActions {
+    private val activityScope = MainScope()
     private val model get() = (application as RollApplication).connection
+    override val preferences get() = model.options
     private val notifyPermission = registerForActivityResult(ActivityResultContracts.RequestPermission()) { }
     private val usb by lazy { getSystemService(UsbManager::class.java) }
     private val permissionAction get() = "$packageName.USB_PERMISSION"
@@ -74,10 +80,11 @@ class MainActivity : ComponentActivity(), RollActions {
                     }
                 }
             }
-            DisposableEffect(state.progress != null) {
+            val keepAwake = state.progress != null && preferences.keepAwake
+            DisposableEffect(keepAwake) {
                 val flag = WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON
-                if (state.progress != null) window.addFlags(flag)
-                onDispose { window.clearFlags(flag) }
+                if (keepAwake) window.addFlags(flag)
+                onDispose { if (keepAwake) window.clearFlags(flag) }
             }
             RollApp(state, this@MainActivity)
         }
@@ -111,6 +118,7 @@ class MainActivity : ComponentActivity(), RollActions {
     }
 
     override fun onDestroy() {
+        activityScope.cancel()
         unregisterReceiver(usbEvents)
         super.onDestroy()
     }
@@ -162,6 +170,36 @@ class MainActivity : ComponentActivity(), RollActions {
     override fun folderChanged() = model.folderChanged()
     override fun refresh() = model.refresh()
     override fun save(ids: List<Long>, format: DownloadFormat) = model.save(ids, format)
+    override fun setLiveMode(mode: LiveMode) = model.setLiveMode(mode)
+    override suspend fun planAllNef() = model.planAllNef()
+    override fun saveAllNef(plan: NefPlan) = model.saveAllNef(plan)
+    override suspend fun prefetch(shot: Shot) = model.prefetch(shot)
+
+    override fun share(shots: List<Shot>) {
+        activityScope.launch {
+            try {
+                openShare(model.prepareShare(shots))
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                model.shareFailed(e)
+            }
+        }
+    }
+
+    override suspend fun shareFrames(
+        shots: List<Shot>, spec: FrameSpec, info: CaptureInfo,
+        picked: android.net.Uri?, onProgress: (Int) -> Unit
+    ) = openShare(model.prepareShare(shots, spec, info, picked, onProgress))
+
+    private fun openShare(intent: Intent) {
+        if (!lifecycle.currentState.isAtLeast(androidx.lifecycle.Lifecycle.State.RESUMED))
+            throw java.io.IOException("请在归片前台打开分享")
+        startActivity(intent)
+    }
+
+    override fun retryTransfer() = model.retryTransfer()
+    override fun discardRetry() = model.discardRetry()
     override fun cancel() = model.cancel()
     override suspend fun thumb(shot: Shot, dense: Boolean, localOnly: Boolean,
                                onCompact: ((android.graphics.Bitmap) -> Unit)?) =

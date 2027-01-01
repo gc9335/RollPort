@@ -6,6 +6,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.runBlocking
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.io.IOException
 import java.net.InetAddress
 import java.net.ServerSocket
@@ -113,6 +115,57 @@ class PtpIpTest {
     }
 
     private val photo = Photo(0xf1000001, "abc.NEF", 11, 800, 600, "", true)
+
+    @Test fun openingThumbnailIsConsumedOnceAndCannotSurviveAReusedHandle() {
+        val card = 0x10001
+        val first = byteArrayOf(-1, -40, 1, 2, -1, -39)
+        val next = byteArrayOf(-1, -40, 3, 4, -1, -39)
+        simulation(false, {
+            command(0x90c4, 2, 5)
+            data(2, first)
+            command(0x90c4, 3, 7)
+            data(3, first)
+            command(0x1004, 4)
+            data(4, le(8).putInt(1).putInt(card).array())
+            command(0x1007, 5, card, 0, 0)
+            data(5, le(8).putInt(1).putInt(7).array())
+            command(0x90c4, 6, 7)
+            data(6, next)
+        }, operations = listOf(0x90c4)) { camera ->
+            camera.primeCompact(5)
+            camera.primeCompact(5)
+            assertArrayEquals(first, camera.thumbnail(5, dense = true))
+            camera.primeCompact(7)
+            assertArrayEquals(intArrayOf(7), camera.handles())
+            assertArrayEquals(next, camera.thumbnail(7, dense = true))
+        }
+    }
+
+    @Test fun optionalWarmupDoesNotDowngradeTheRequestedQualityOrHideBusyFiles() {
+        val compact = byteArrayOf(-1, -40, 1, 2, -1, -39)
+        val large = byteArrayOf(-1, -40, 3, 4, 5, -1, -39)
+        simulation(false, {
+            command(0x90c4, 2, 9)
+            data(2, compact)
+            command(0x920f, 3, 9)
+            data(3, large)
+            command(0x90c4, 4, 10)
+            response(4, 0x2019)
+            command(0x90c4, 5, 10)
+            data(5, compact)
+            command(0x90c4, 6, 11)
+            response(6, 0x2009)
+            command(0x90c4, 7, 11)
+            data(7, compact)
+        }, operations = listOf(0x90c4, 0x920f)) { camera ->
+            camera.primeCompact(9)
+            assertArrayEquals(large, camera.thumbnail(9, dense = false))
+            camera.primeCompact(10)
+            assertArrayEquals(compact, camera.thumbnail(10, dense = true))
+            camera.primeCompact(11)
+            assertArrayEquals(compact, camera.thumbnail(11, dense = true))
+        }
+    }
 
     @Test fun staCataloguePreviewAndOriginalStayOnTheSameSession() {
         val id = 0x29000073
@@ -541,6 +594,38 @@ class PtpIpTest {
         }
     }
 
+    @Test fun foregroundSaveReusesOnlyTheAlreadyReadPrefixOnTheWire() {
+        val start = VisibleJpeg.STEP.toInt()
+        val bytes = ByteArray(start + 360_000) { (it % 251).toByte() }
+        val original = photo.copy(size = bytes.size.toLong())
+        simulation(true, {
+            command(0x101b, 2, photo.id.toInt(), 0, start)
+            data(2, bytes.copyOfRange(0, start))
+            command(0x101b, 3, photo.id.toInt(), start, bytes.size - start)
+            data(3, bytes.copyOfRange(start, bytes.size))
+        }) { camera ->
+            assertTrue(camera.canReadRanges)
+            val out = ByteArrayOutputStream()
+            out.write(camera.part(photo.id.toInt(), 0, start)!!)
+            val reports = mutableListOf<Long>()
+            camera.copyFrom(original, out, start.toLong()) { reports.add(it) }
+            assertTrue(reports.all { it > start })
+            assertEquals(original.size, reports.last())
+            assertArrayEquals(bytes, out.toByteArray())
+        }
+    }
+
+    @Test fun cannotAppendNonRangeTransfersOrInvalidOffsets() {
+        simulation(false, {}) { camera ->
+            assertFalse(camera.canReadRanges)
+            for (start in listOf(-1L, 1L, photo.size + 1L)) {
+                assertThrows(IllegalArgumentException::class.java) {
+                    camera.copyFrom(photo, ByteArrayOutputStream(), start) {}
+                }
+            }
+        }
+    }
+
     @Test fun partialProgressReflectsWrittenBytesAcrossRequests() {
         val block = 2 * 1024 * 1024
         val step = 256 * 1024
@@ -560,6 +645,64 @@ class PtpIpTest {
             }
             assertArrayEquals(bytes, output.toByteArray())
             assertEquals((1L..9L).map { it * step } + original.size, progress)
+        }
+    }
+
+    @Test fun pipedFileWritesFinishInOrderBeforeProgressAndIncludeTheTail() {
+        val block = 2 * 1024 * 1024
+        val bytes = ByteArray(block + 1024 * 1024 + 19) { ((it * 23) % 251).toByte() }
+        val original = photo.copy(size = bytes.size.toLong())
+        simulation(true, {
+            command(0x101b, 2, photo.id.toInt(), 0, block)
+            data(2, bytes.copyOfRange(0, block))
+            command(0x101b, 3, photo.id.toInt(), block, bytes.size - block)
+            data(3, bytes.copyOfRange(block, bytes.size))
+        }) { camera ->
+            val target = File.createTempFile("rollport", ".jpg")
+            try {
+                val reports = mutableListOf<Long>()
+                target.outputStream().use { file ->
+                    camera.copy(original, file) {
+                        assertEquals(file.channel.size(), it)
+                        reports.add(it)
+                    }
+                }
+                assertEquals((1..12).map { it * 256L * 1024 } + original.size, reports)
+                assertArrayEquals(bytes, target.readBytes())
+            } finally {
+                target.delete()
+            }
+        }
+    }
+
+    @Test fun lastBlockWriteFailureIsReportedAndCannotPublishSuccess() {
+        val size = 1024 * 1024
+        val original = photo.copy(size = size.toLong())
+        simulation(true, {
+            command(0x101b, 2, photo.id.toInt(), 0, size)
+            data(2, ByteArray(size))
+        }) { camera ->
+            val target = File.createTempFile("rollport", ".jpg")
+            try {
+                val reports = mutableListOf<Long>()
+                object : FileOutputStream(target) {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        if (channel.size() == 0L) Thread.sleep(3)
+                        if (channel.size() + len == original.size) throw IOException("storage full")
+                        super.write(b, off, len)
+                    }
+                }.use { file ->
+                    val error = assertThrows(IOException::class.java) {
+                        camera.copy(original, file) { reports.add(it) }
+                    }
+                    assertEquals("storage full", error.message)
+                }
+                assertEquals(3 * 256L * 1024, target.length())
+                assertEquals(target.length(), reports.last())
+                assertTrue(camera.isClosed)
+            } finally {
+                target.delete()
+            }
         }
     }
 

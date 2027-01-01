@@ -1,60 +1,125 @@
-<div align="center">
-  <a href="https://github.com/gc9335/RollPort/releases/download/v0.3.9/RollPort-0.3.9-demo.mp4"><img src="docs/home/hero.jpg" width="100%" alt="归片 RollPort · 从尼康相机，直达安卓相册。点击查看 60 秒演示"></a>
-  <br><br>
-  <a href="https://github.com/gc9335/RollPort/releases/download/v0.3.9/RollPort-0.3.9.apk"><img src="docs/home/download.svg" width="30%" alt="下载归片 0.3.9 Android 安装包"></a>&nbsp;
-  <a href="https://github.com/gc9335/RollPort/releases/download/v0.3.9/RollPort-0.3.9-demo.mp4"><img src="docs/home/video.svg" width="30%" alt="观看 60 秒介绍视频"></a>&nbsp;
-  <a href="docs/guide.md"><img src="docs/home/guide.svg" width="30%" alt="打开连接与使用指南"></a>
-</div>
+<h1 align="center">归片 RollPort</h1>
 
-# 归片 · RollPort
+<p align="center"><strong>尼康相机拍完，安卓手机选片。</strong><br>想马上分享，就收直出的 JPG。想留着精修，随时补齐 NEF 原片。</p>
 
-**一次快门，一格照片。** 用 JPG + NEF 双格式拍摄时，归片会把同一张照片的两个文件放在一起。想发给朋友就保存直出的 JPG，想留着慢慢修就把 NEF 原片也带走。
+<p align="center">
+  <a href="https://github.com/gc9335/RollPort/releases/download/v0.4.2/RollPort-0.4.2.apk"><img src="docs/home/download.svg" width="165" alt="下载归片 RollPort 0.4.2 APK"></a>&nbsp;
+  <a href="docs/guide.md"><img src="docs/home/guide.svg" width="165" alt="打开归片使用指南"></a>
+</p>
 
-归片是一款开源的尼康相机传图工具。在安卓手机上直接浏览存储卡，挑好再下载。无需注册，照片无需上传云端。
+<p align="center">
+  <a href="https://github.com/gc9335/RollPort/releases/tag/v0.4.2">0.4.2 更新内容</a>　·　Android 10 及以上　·　<a href="LICENSE">MIT 开源</a>
+</p>
 
-[最新版本](https://github.com/gc9335/RollPort/releases/latest)　·　[机型与连接](#连接相机)　·　[源码构建](#从源码运行)　·　[反馈问题](https://github.com/gc9335/RollPort/issues)
+<p align="center">
+  <a href="docs/screenshots/wifi.png"><img src="docs/screenshots/wifi.png" width="31%" alt="选择 Nikon Z 30，通过相机热点或局域网连接"></a>&nbsp;
+  <a href="docs/screenshots/mosaic.png"><img src="docs/screenshots/mosaic.png" width="31%" alt="拼图墙以不同大小展示同一天的照片，保留拍摄顺序"></a>&nbsp;
+  <a href="docs/screenshots/frame.png"><img src="docs/screenshots/frame.png" width="31%" alt="在柔焦相框里预览 4:5 画幅、照片参数和 RollPort 手写签名"></a>
+</p>
 
-## 还记得是哪一天拍的吗？
+**一次快门，一格照片。** 同一张照片的 JPG 和 NEF（尼康 RAW 原片）共用一张缩略图。可以先浏览存储卡，挑中再传，也可以开启边拍边传。无需注册，照片在相机和手机之间传输，归片不会改写或删除卡上的原片。
 
-点开月份封面，只看当月的照片。还记得具体哪天，就打开日历。有照片的日期会摊开一小叠预览，优先选取不同时段、画面有差别的照片。相似的连拍仍会完整保留在当天相册里。
+[连接相机](#连接相机)　·　[边拍边传](#边拍边传与原片补存)　·　[相册与日历](#按拍摄日期找照片)　·　[筛选与选片](#筛选与选片)　·　[水印与签名](#水印与签名)　·　[偏好设置](#偏好设置)　·　[自行构建](#从源码运行)
 
-![从左到右依次是月份封面、拍摄日历、上拉后的当天照片和拼图墙](docs/home/browse.jpg)
+## 边拍边传与原片补存
 
-| 想做什么 | 在相册里这样操作 |
+在相册左下角点齿轮，打开 **边拍边传**。选好格式，点「开始接收」。相册标题旁会显示正在接收的格式，轻点标记就能切换或停止。
+
+<p align="center">
+  <a href="docs/screenshots/settings.png"><img src="docs/screenshots/settings.png" width="31%" alt="独立设置页的相机操作、默认格式、保存位置与传输开关"></a>&nbsp;
+  <a href="docs/screenshots/live.png"><img src="docs/screenshots/live.png" width="31%" alt="在边拍边传中选中 JPG + NEF，先接收 JPG 再补齐该批原片"></a>&nbsp;
+  <a href="docs/screenshots/nef.png"><img src="docs/screenshots/nef.png" width="31%" alt="整卡共 7 张 NEF，已保存 1 张，待补 6 张"></a>
+</p>
+
+| 你想怎么传 | 在归片里这样做 |
 | --- | --- |
-| 只看某一天 | 在「按日」点日期标题，返回时回到之前的位置。在日历点日期可直接进入当天，长按则先在下方预览。 |
-| 翻到上一次拍摄 | 上拉日历底部面板展开半屏，左右滑动切换拍摄日，自动跳过空白日期。滑动上方月历翻月，点年月直接选月。 |
-| 快速找一张旧照片 | 按住右边缘上下拖动，松手后轻点浮现的日期精确跳转。进入单月后，时间轴只在这个月内移动。 |
-| 一屏多看几张 | 双指连续缩放，或在设置中选「大图、标准、紧凑、一览」。等大网格和拼图墙都能用，日历下方也会跟着切换。 |
-| 切换浏览方式 | 左右滑动或点底部的「全部、按月、按日」。三个视图分别记住位置，双击当前标签回到顶部。 |
+| 现场先拿到 JPG | 选 **JPG**。只接收开启后新增的照片，保存相机直出文件，不二次压缩。 |
+| 每张都要留 RAW | 选 **JPG + NEF**。每批先收完 JPG，再收这一批全部可用的 NEF。只拍了 RAW 的照片也会保留。 |
+| 只带走选中的几张 | 点「选择」后拖过照片，下载栏会显示张数和大小。想整天或整月带走，在日期标题或月详情点「全选」。 |
+| 之前只传了 JPG | 打开 **设置 → 补存全部 NEF**。归片会检查整张卡，跳过已由归片保存到当前目录且可核对的原片。即使只看某一天，补存也覆盖其他日期。 |
+| 传到一半断线 | 已完成的文件保留。重新连接并核对后，重试剩余文件。中断的单个文件会从头读取。 |
 
-竖拍照片会按可读到的方向信息转正。缩略图铺满格子，点开看完整构图。左右滑动换片，双击或双指放大检查细节。横屏下可以一边看照片，一边查看参数或保存。
+图中这张卡有 7 份 NEF，手机已存 1 份，所以只需再传 6 份。确认前可以看到总大小和保存目录。
 
-## 挑一次，带走需要的文件
+> 边拍边传只在本次连接生效。机身需要支持连接期间继续拍照，并向当前连接提供新增文件。建议先拍一张确认。已有照片可手动选择或整卡补存。
 
-点「选择」，用手指划过一排照片。多选了几张，原路拖回就能撤销。从已选照片起拖可以批量取消。长按后纵向拖动，停在屏幕边缘会自动滚动。想整天或整月保存，点对应日期或月份的「全选」。
+## 按拍摄日期找照片
 
-![批量选择 JPG 和 NEF，在水印预览中勾选参数，以及实际导出的柔焦相框照片](docs/home/save.jpg)
+只记得拍摄月份，就从封面找。还记得具体哪天，就打开右下角的拍摄日历。
 
-| 保存方式 | 手机上会得到什么 |
+<p align="center">
+  <a href="docs/screenshots/months.png"><img src="docs/screenshots/months.png" width="31%" alt="每月一张封面，左下角显示月份、年份和照片数"></a>&nbsp;
+  <a href="docs/screenshots/calendar.png"><img src="docs/screenshots/calendar.png" width="31%" alt="上拉拍摄日历，展开 12 月 24 日的 12 张照片"></a>&nbsp;
+  <a href="docs/screenshots/album.png"><img src="docs/screenshots/album.png" width="31%" alt="按日相册中同一张照片的 JPG 和 NEF 合在一格，四连拍折叠为一张封面"></a>
+</p>
+
+- **按月**　点封面后只显示这个月的照片。返回就能继续翻其他月份。
+- **按日**　点日期标题，只看那一天。按住相册最右侧上下拖动可以快速跳到另一个日期。
+- **拍摄日历**　有照片的日期会展开一叠小图，优先挑选画面有差别的照片。长按日期预览，上拉底部面板展开，左右滑动切到相邻的拍摄日，自动跳过空白日期。
+- **网格与拼图墙**　双指连续缩放，松手后保留比例和拍摄顺序。日历下方也会跟随布局。竖拍缩略图按可读到的方向信息转正，点开看完整构图。
+
+左右滑动可以切换「全部」「按月」「按日」。三种视图各自记住浏览位置，双击当前标签回到顶部。
+
+## 筛选与选片
+
+点相册顶部的放大镜，输入文件名片段或拍摄日期。例如，输入 `2026-12-24`，再选「未保存」和「JPG + NEF」，就能找到当天还没传到手机的双格式照片。
+
+<p align="center">
+  <a href="docs/screenshots/search.png"><img src="docs/screenshots/search.png" width="31%" alt="同时使用未保存与 JPG + NEF 两个筛选条件，得到 6 张照片"></a>&nbsp;
+  <a href="docs/screenshots/filmstrip.png"><img src="docs/screenshots/filmstrip.png" width="31%" alt="展开大图顶部的胶片带，在相邻照片间切换"></a>&nbsp;
+  <a href="docs/screenshots/batch.png"><img src="docs/screenshots/batch.png" width="31%" alt="选中一组四连拍，下载前查看格式、总张数和大小"></a>
+</p>
+
+| 操作 | 用法 |
 | --- | --- |
-| **JPG** | 默认选项。直接保存相机生成的 JPG，不重新压缩。混选时跳过只有 RAW 的照片。 |
-| **JPG + NEF** | 对已配对的照片，同时保存 JPG 和尼康 RAW 原片。浏览时两份文件共用一张缩略图。只有 NEF 的照片也能单独保存原片。 |
-| **水印** | 另存带柔焦相框的 JPG。单张和批量都能用，选了双格式还可以同时保留未修改的 NEF。 |
+| 找出漏传的文件 | 按「未保存」「部分保存」「已存齐」筛选，还可以限定「仅 JPG」「JPG + NEF」「仅 NEF」。选「部分保存」可以找出只存了一份的照片。 |
+| 挑出连拍里最好的一张 | 归片根据拍摄时间、序号和目录判断连拍，至少三张才会折叠。点封面展开，点角标收起。直接勾选封面会选中整组。 |
+| 比较相邻画面 | 点大图顶部的序号展开胶片带，轻点缩略图换片。双击或双指放大，检查焦点和细节。 |
+| 一次选中好几排 | 长按后拖动，停在边缘会自动滚屏。原路拖回可以撤销刚才的范围，从已选照片起拖可以批量取消。 |
 
-在「相册设置 → 保存位置」选择文件夹，默认保存到 `Pictures/RollPort`。归片会跳过已保存到当前目录的同一原片。传输时能看到当前文件、进度和速度，也可以取消。中断后保留已完成的文件，未完成的单个文件需要从头重传。
+横过手机，左边看完整构图，右边核对机型、焦距、光圈、快门和 ISO。确认后选「JPG」或「JPG + NEF」，也能直接用系统分享菜单发送 JPG。
 
-### 给照片留一行拍摄信息
+<p align="center">
+  <a href="docs/screenshots/landscape.png"><img src="docs/screenshots/landscape.png" width="96%" alt="横屏时左边显示照片，右边核对焦距、光圈、快门、ISO 并选择一起保存"></a>
+</p>
 
-点开照片就能看 **机型、镜头、焦距、光圈、快门、ISO 和拍摄时间**。在下载栏点「水印」进入预览，也可从「相册设置 → 本地照片加水印」选择手机里的照片。
+## 水印与签名
 
-- **柔焦相框**　用照片本身铺出模糊背景，保留完整构图。可调边距和模糊程度，支持原图、1:1、4:5、3:4、9:16、3:2、4:3 和 16:9。
-- **拍摄参数**　七项默认全选，不想展示的可以逐项关掉。文件里没有的参数会自动略过。
-- **个人签名**　在「签名 → 新增签名」保存名字和字体。可保存多组，随时切换、编辑或删除。内置霞鹜文楷、马善政、龙藏、Kalam、Sacramento、Allura 和 Great Vibes。
+在单张预览或多选下载栏点 **水印**。归片会用照片本身生成虚化背景，清晰的主体留在中间。可以调画幅、边距和模糊程度，预览后再保存或分享。
+
+<p align="center">
+  <a href="docs/screenshots/metadata.png"><img src="docs/screenshots/metadata.png" width="36%" alt="自由勾选机型、镜头、焦距、光圈、快门、ISO 与时间"></a>&nbsp;
+  <a href="docs/screenshots/signature.png"><img src="docs/screenshots/signature.png" width="36%" alt="用 RollPort 示例签名比较不同手写字体"></a>
+</p>
+
+- **拍摄参数**　机型、镜头、焦距、光圈、快门、ISO 和时间默认全选，可逐项关闭。文件里缺少的参数会自动略过。
+- **个人签名**　点「签名 → 新增签名」，把名字和字体保存在手机上。内置七种中英文字体，可保留多套签名，随时切换。
+- **批量出图**　一次设置可用于多张照片。水印图另存为 JPG，随选项一起保存的 NEF 保持原样。已在手机里的照片也能从「设置 → 本地照片加水印」打开。
+
+## 偏好设置
+
+连接页和相册的左下角都能打开设置。可以预先选好默认下载格式、保存目录和下次打开相册的视图。默认目录是 `Pictures/RollPort`，也可以用系统文件选择器指定其他目录。
+
+<details>
+<summary><strong>查看相册布局、预读和动效开关</strong></summary>
+
+| 在设置中 | 可调整的选项 |
+| --- | --- |
+| 传输与保存 | 默认 JPG 或 JPG + NEF、保存位置、自动连接相机热点、传输时保持亮屏 |
+| 相册显示 | 等大网格或拼图墙、大图到一览四种密度预设、默认视图、折叠连拍、右侧时间轴、大图预读 JPG 原片 |
+| 手势与动效 | 缩放振动、减少动态效果。系统关闭动画时，归片跟随系统。 |
+
+<p align="center">
+  <a href="docs/screenshots/preferences.png"><img src="docs/screenshots/preferences.png" width="330" alt="相册布局、默认视图、时间轴、缩放振动与减少动态效果"></a>
+</p>
+
+</details>
 
 ## 连接相机
 
-在 Android 10 或更新的手机上安装 [最新版 APK](https://github.com/gc9335/RollPort/releases/latest)，可用 [SHA-256 校验文件](https://github.com/gc9335/RollPort/releases/download/v0.3.9/SHA256SUMS.txt)核对 0.3.9 安装包。打开归片，轻点相机上方的型号选择机身。第一次用 Wi-Fi 连接 Z 30，先看**谁开热点**。
+**Wi-Fi 和 USB 用来传图，蓝牙用于发现和连接检测。** 目前有实机联调记录的是 Nikon Z 30 的两种 Wi-Fi 方式。
+
+在 Android 10 及以上的手机上安装 [0.4.2 APK](https://github.com/gc9335/RollPort/releases/download/v0.4.2/RollPort-0.4.2.apk)，可用 [SHA-256 校验文件](https://github.com/gc9335/RollPort/releases/download/v0.4.2/SHA256SUMS.txt)核对下载文件。打开归片，点相机上方的型号选择机身。第一次用 Wi-Fi 连接 Z 30，先看**谁开热点**。
 
 | 使用场景 | 相机上怎么做 | 归片里怎么选 |
 | --- | --- | --- |
@@ -72,7 +137,7 @@
 | APS-C | Z 70、Z 50II、Z 50、Z 30、Z fc |
 | 电影机 | ZR |
 
-**Z 30 已有 Wi-Fi AP 和 STA 实机联调记录。** 其余机型提供插图、选择和型号识别，传输兼容性待各机型验证。归片记住上次选择，连上后优先显示识别到的实际型号。可用功能取决于机身报告的能力。
+除 Z 30 外，其他机型提供插图、选择和型号识别，传输兼容性待各机型验证。归片记住上次选择，连上后优先显示识别到的实际型号。可用功能取决于机身报告的能力。
 
 </details>
 
@@ -82,19 +147,19 @@
 1. 先确认相机还醒着，并退出其他正在占用相机连接的应用。使用 STA 时，机身显示「IP 地址配置完成」后还要按一次 OK。
 2. 首次配对按机身提示完成确认。归片会在相同网段优先尝试上次的地址，再核对机身身份。换了网络或 IP 时可以重新输入。
 3. 连接后可从系统通知回到相册或断开。Wi-Fi 短时掉线时，归片会尝试重连原机身。相机休眠、热点关闭和系统省电都可能打断连接。从最近任务划掉应用会断开。
-4. 在「相册设置 → 连接日志」查看连接状态与缓存占用。反馈问题时请附机型、连接方式、Android 版本和复现步骤，遮住设备标识、地址与私人照片。
+4. 在「设置 → 连接日志」查看连接状态与缓存占用。[反馈问题](https://github.com/gc9335/RollPort/issues)时请附机型、连接方式、Android 版本和复现步骤，遮住设备标识、地址与私人照片。
 
 [完整连接步骤与常见情况](docs/guide.md#在相机和手机上连接)
 
 </details>
 
-## 照片多了，怎样少等一会儿？
+## 缓存与原片
 
-**先读你正在看的，再补屏幕外的。** 滚动和缩放时，归片让当前画面的照片先加载。手指停下来后，归片在后台逐张补齐缩略图。再次连接同一张卡时会先比对目录，复用已有预览。聚焦单日或放大查看时，按需读取更清晰的预览。双格式照片在 STA 下缺少大图时，还会尝试读取 NEF 里的内嵌预览，避免只为看一眼就下载完整 JPG。
+**再打开相册时，先用已有缩略图。** 归片核对相机和目录后复用缓存，优先加载正在浏览的区域，空闲时逐张补齐其他日期的预览。双格式照片共用一份缩略图。按日聚焦或放大看图时，再按需加载更多细节。
 
-**传原片时，让手机也一起工作。** Wi-Fi 通过 PTP/IP 读取相机文件，按机身响应调整分段大小。保存水印 JPG 和配对 NEF 时，手机能在接收 NEF 的同时制作水印。实际速度取决于机身、存储卡、网络和保存目录。
+**看预览和保存原片分开。** STA 模式下，机身没有提供合适的大图时，归片会尝试读取配对 NEF 内嵌的预览。Wi-Fi 传输使用 PTP/IP，按机身响应调整分段大小。导出水印 JPG 时，手机可以同时接收对应 NEF。实际速度取决于机身、存储卡、无线网络和目标目录。
 
-**照片留在自己的设备上。** 相机原片不会被应用改写或删除。缩略图和目录放在应用私有缓存中，缩略图按需增长，上限约 2 GiB。签名保存在本机。分享原片前，记得检查 EXIF 中可能包含的位置信息。
+**缩略图按需占空间，上限 2 GiB。** 索引和临时大图另计。可在「设置 → 连接日志」查看缓存用量。原片分享前，建议检查 EXIF 中是否包含位置等个人信息。
 
 [缓存与传输细节](docs/guide.md#缓存与传输) · [后台连接](docs/guide.md#后台连接) · [技术参考](docs/guide.md#技术参考)
 
@@ -114,4 +179,6 @@ Windows 使用 `gradlew.bat` 执行相同任务。调试 APK 位于 `app/build/o
 
 源码采用 [MIT 许可证](LICENSE)，允许商用和修改，分发副本或实质部分时须保留版权与许可声明。字体、工具、机身插图和演示素材详见[第三方说明](docs/credits.md)。
 
-截图与视频来自归片正式版，使用模拟相机和[公开摄影作品](docs/photographs.md)演示。日期与拍摄参数仅供展示。归片是独立开发的应用，与尼康没有隶属或背书关系。
+本页截图来自归片 0.4.2 正式版，使用独立 Android 模拟器、模拟相机和[已署名的公开摄影作品](docs/photographs.md)。文件名、日期、拍摄参数和双格式配对用于演示。[早期 60 秒视频](https://github.com/gc9335/RollPort/releases/download/v0.3.9/RollPort-0.3.9-demo.mp4)展示的是 0.3.9。
+
+归片是独立开发的应用，与尼康没有隶属或背书关系。

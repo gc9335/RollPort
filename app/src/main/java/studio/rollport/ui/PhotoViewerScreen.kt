@@ -1,5 +1,6 @@
 package studio.rollport.ui
 
+import androidx.activity.compose.BackHandler
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
@@ -111,7 +112,8 @@ internal fun PhotoViewerScreen(
     interactive: Boolean = true,
     transitionProgress: () -> Float = { 1f },
     sourceRectInRoot: () -> Rect? = { null },
-    sourceCornerDp: () -> Dp = { 7.dp }
+    sourceCornerDp: () -> Dp = { 7.dp },
+    preferMissing: Boolean = false
 ) {
     val photos = state.shots
     if (photos.isEmpty()) {
@@ -155,7 +157,43 @@ internal fun PhotoViewerScreen(
         }
     }
 
-    var requested by remember(state.session) { mutableStateOf(DownloadFormat.JPG) }
+    var showFilmstrip by remember(state.session) { mutableStateOf(false) }
+
+    LaunchedEffect(interactive) {
+        if (!interactive) showFilmstrip = false
+    }
+
+    val handleBack: () -> Unit = {
+        if (showFilmstrip) showFilmstrip = false else onBack()
+    }
+
+    BackHandler(enabled = interactive && showFilmstrip) {
+        showFilmstrip = false
+    }
+
+    fun jumpToPage(targetIndex: Int) {
+        val target = targetIndex.coerceIn(0, photos.lastIndex)
+        if (target == currentIndex && pageJumpJob?.isActive != true) return
+        val distance = abs(target - currentIndex)
+        pendingPage = target
+        pageJumpJob?.cancel()
+        pageJumpJob = scope.launch {
+            try {
+                if (reduceMotion || distance > 2) {
+                    pagerState.scrollToPage(target)
+                } else {
+                    pagerState.animateScrollToPage(target)
+                }
+            } finally {
+                if (pendingPage == target) pendingPage = null
+            }
+        }
+    }
+
+    val initialFormat = if (preferMissing) DownloadFormat.BOTH else actions.preferences.defaultFormat
+    var requested by remember(state.session, preferMissing, initialFormat) {
+        mutableStateOf(initialFormat)
+    }
     val format = when {
         currentShot.paired -> requested
         currentPhoto.raw -> DownloadFormat.BOTH
@@ -177,6 +215,17 @@ internal fun PhotoViewerScreen(
     if (showInfo) CaptureSheet(currentShot, info) { showInfo = false }
 
     val isSaved = remember(output, state.saved) { output.all { it.id in state.saved } }
+    val allFiles = remember(currentShot) { currentShot.files(DownloadFormat.BOTH) }
+    val jpgSaved = remember(allFiles, state.saved) {
+        allFiles.any { !it.raw && it.id in state.saved }
+    }
+    val rawFile = remember(allFiles) { allFiles.firstOrNull { it.raw } }
+    val rawSaved = remember(rawFile, state.saved) {
+        rawFile != null && rawFile.id in state.saved
+    }
+    val rawTag = remember(rawFile?.name, rawFile?.raw) {
+        rawFile?.let { photoFormatTag(it) } ?: "RAW"
+    }
     val formatTag = remember(currentPhoto.name, currentPhoto.raw) { photoFormatTag(currentPhoto) }
     val previewBitmap = currentPreview?.bitmap
     val specLine = remember(currentPhoto, previewBitmap, output, info.taken) {
@@ -196,10 +245,35 @@ internal fun PhotoViewerScreen(
         photoSpecLine(displayPhoto, info.taken)
     }
     val isDownloading = state.progress != null
+    val isSharing = state.progress?.sharing == true
+    val isSaving = isDownloading && !isSharing
+    val hasJpg = remember(allFiles) { allFiles.any { !it.raw } }
+    val canShare = interactive && hasJpg && previewBitmap != null && !isDownloading
 
     // 仅在转场进行中（p < 1）且未开启系统减少动画时才挂载单一裁剪过渡层；静止看图零额外图层
     val transitionActive by remember(reduceMotion) {
         derivedStateOf { !reduceMotion && transitionProgress() < 0.999f }
+    }
+    val pageSettled by remember(pagerState, currentIndex) {
+        derivedStateOf {
+            !pagerState.isScrollInProgress && pagerState.settledPage == currentIndex
+        }
+    }
+    val canPrefetch = actions.preferences.prefetchJpeg &&
+        interactive &&
+        !transitionActive &&
+        pageSettled &&
+        previewBitmap != null &&
+        hasJpg &&
+        !jpgSaved &&
+        !showFilmstrip &&
+        !showInfo &&
+        !isDownloading &&
+        !state.listing
+    LaunchedEffect(state.session, currentShot, canPrefetch) {
+        if (canPrefetch) {
+            actions.prefetch(currentShot)
+        }
     }
     // 关闭瞬间同步锁定当前放大倍率和偏移，避免首帧跳回 1×；完全展开后复位
     var wasInteractive by remember { mutableStateOf(interactive) }
@@ -284,8 +358,14 @@ internal fun PhotoViewerScreen(
         val hasPrev = currentIndex > 0
         val hasNext = currentIndex < photos.lastIndex
         val saveLabel = when {
-            isDownloading -> "保存中…"
-            isSaved -> "已保存"
+            isSaving -> "保存中…"
+            isSaved -> when {
+                currentShot.paired && !rawSaved -> "已保存 JPG"
+                currentShot.paired && !jpgSaved -> "已保存 $rawTag"
+                else -> "已保存"
+            }
+            currentShot.paired && jpgSaved && !rawSaved -> "补存 $rawTag"
+            currentShot.paired && !jpgSaved && rawSaved -> "补存 JPG"
             currentShot.paired && format == DownloadFormat.BOTH -> "一起保存"
             currentPhoto.raw -> "保存 $formatTag"
             else -> "保存 JPG"
@@ -354,7 +434,7 @@ internal fun PhotoViewerScreen(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                     ) {
-                        RollCircleIconButton(onClick = onBack, size = 32.dp) {
+                        RollCircleIconButton(onClick = handleBack, size = 32.dp) {
                             RollIcons.ChevronLeft(color = RollPalette.Ink, size = 16.dp)
                         }
                         Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
@@ -386,12 +466,13 @@ internal fun PhotoViewerScreen(
                                         modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                     )
                                 }
-                                Text(
-                                    text = "${currentIndex + 1}/${photos.size}",
-                                    color = RollPalette.InkMuted,
-                                    fontSize = 11.5.sp,
-                                    fontFamily = RollSans,
-                                    maxLines = 1
+                                FilmstripToggleChip(
+                                    currentIndex = currentIndex,
+                                    totalCount = photos.size,
+                                    expanded = showFilmstrip,
+                                    enabled = interactive,
+                                    compact = true,
+                                    onToggle = { showFilmstrip = !showFilmstrip }
                                 )
                             }
                         }
@@ -413,13 +494,26 @@ internal fun PhotoViewerScreen(
                                 modifier = Modifier.fillMaxWidth()
                             )
                         }
-                        FrameButton(enabled = currentPreview?.bitmap != null && !isDownloading) {
-                            currentPreview?.let { onFrame(currentShot, it, format) }
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            FrameButton(enabled = currentPreview?.bitmap != null && !isDownloading) {
+                                currentPreview?.let { onFrame(currentShot, it, format) }
+                            }
+                            ShareButton(
+                                enabled = canShare,
+                                onClick = { actions.share(listOf(currentShot)) },
+                                compact = true
+                            )
                         }
                         RollFeedback(
                             progress = state.progress,
                             message = state.message,
                             onCancel = actions::cancel,
+                            retryCount = state.retryCount,
+                            onRetry = actions::retryTransfer,
+                            onDismissRetry = actions::discardRetry,
                             belowPhoto = true
                         )
                     }
@@ -446,7 +540,7 @@ internal fun PhotoViewerScreen(
                             text = saveLabel,
                             onClick = { actions.save(listOf(currentShot.id), format) },
                             enabled = !isDownloading,
-                            loading = isDownloading,
+                            loading = isSaving,
                             containerColor = if (isSaved) RollPalette.Surface else RollPalette.Ink,
                             contentColor = if (isSaved) RollPalette.Ink else RollPalette.OnDark,
                             leadingIcon = {
@@ -498,7 +592,7 @@ internal fun PhotoViewerScreen(
                     modifier = Modifier
                         .size(28.dp)
                         .clip(CircleShape)
-                        .clickable(role = Role.Button, onClick = onBack),
+                        .clickable(role = Role.Button, onClick = handleBack),
                     contentAlignment = Alignment.Center
                 ) {
                     RollIcons.ChevronLeft(color = RollPalette.Ink, size = 18.dp)
@@ -536,15 +630,21 @@ internal fun PhotoViewerScreen(
                         )
                     }
 
-                    Text(
-                        text = "${currentIndex + 1}/${photos.size}",
-                        color = RollPalette.InkMuted,
-                        fontSize = 12.sp,
-                        fontFamily = RollSans,
-                        maxLines = 1
+                    FilmstripToggleChip(
+                        currentIndex = currentIndex,
+                        totalCount = photos.size,
+                        expanded = showFilmstrip,
+                        enabled = interactive,
+                        compact = false,
+                        onToggle = { showFilmstrip = !showFilmstrip }
                     )
                 }
 
+                ShareButton(
+                    enabled = canShare,
+                    onClick = { actions.share(listOf(currentShot)) },
+                    compact = true
+                )
             }
 
             Spacer(modifier = Modifier.height(if (compactHeight) 10.dp else 16.dp))
@@ -617,6 +717,9 @@ internal fun PhotoViewerScreen(
                     progress = state.progress,
                     message = state.message,
                     onCancel = actions::cancel,
+                    retryCount = state.retryCount,
+                    onRetry = actions::retryTransfer,
+                    onDismissRetry = actions::discardRetry,
                     belowPhoto = true
                 )
 
@@ -645,7 +748,7 @@ internal fun PhotoViewerScreen(
                         text = saveLabel,
                         onClick = { actions.save(listOf(currentShot.id), format) },
                         enabled = !isDownloading,
-                        loading = isDownloading,
+                        loading = isSaving,
                         containerColor = if (isSaved) RollPalette.Surface else RollPalette.Ink,
                         contentColor = if (isSaved) RollPalette.Ink else RollPalette.OnDark,
                         leadingIcon = {
@@ -677,6 +780,29 @@ internal fun PhotoViewerScreen(
             }
         }
         }
+
+        val filmstripSidePad = if (maxWidth < 380.dp) 16.dp else 20.dp
+        FilmstripOverlay(
+            visible = showFilmstrip && interactive,
+            shots = photos,
+            currentIndex = currentIndex,
+            session = state.session,
+            cache = cache,
+            actions = actions,
+            isLandscape = isLandscape,
+            availableHeight = maxHeight,
+            onSelect = ::jumpToPage,
+            onDismiss = { showFilmstrip = false },
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .fillMaxWidth()
+                .padding(
+                    start = if (isLandscape) 12.dp else filmstripSidePad,
+                    top = if (isLandscape) 8.dp else 60.dp,
+                    // 横屏让出右侧控制列（238dp + 12dp 间距 + 12dp 右边距），贴大图顶部且绝不遮挡计数、信息与保存操作
+                    end = if (isLandscape) 262.dp else filmstripSidePad
+                )
+        )
 
         if (canDrawHeroOverlay && heroBitmap != null) {
             HeroPhotoTransitionOverlay(

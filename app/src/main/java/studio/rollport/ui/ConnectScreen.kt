@@ -3,6 +3,7 @@ package studio.rollport.ui
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.spring
@@ -13,7 +14,6 @@ import androidx.compose.animation.slideInHorizontally
 import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.background
@@ -44,7 +44,12 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.State
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.remember
@@ -54,23 +59,28 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.semantics.Role
-import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import kotlin.math.abs
 import kotlin.math.roundToInt
+import kotlinx.coroutines.launch
 import studio.rollport.Link
 import studio.rollport.Phase
 import studio.rollport.RollActions
@@ -81,8 +91,7 @@ import studio.rollport.WifiMode
 internal fun ConnectScreen(
     state: RollState,
     actions: RollActions,
-    onOpenDiagnostics: () -> Unit,
-    onLocation: () -> Unit,
+    onSettings: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     var manualIp by rememberSaveable(state.wifiMode) { mutableStateOf("") }
@@ -110,32 +119,141 @@ internal fun ConnectScreen(
         }
     }
 
-    var drag by remember { mutableFloatStateOf(0f) }
-    val follow = animateFloatAsState(drag, spring(0.92f, 900f), label = "link drag")
+    val reduceMotion = LocalReduceMotion.current
+    val scope = rememberCoroutineScope()
+    val indicatorPos = remember { Animatable(state.link.ordinal.toFloat()) }
+    val dragActive = remember { mutableStateOf(false) }
+    val currentLinkState = rememberUpdatedState(state.link)
+    val reduceMotionState = rememberUpdatedState(reduceMotion)
+    val chooseLinkState = rememberUpdatedState(actions::choose)
+    val pendingVelocity = remember { floatArrayOf(Float.NaN) }
+    val dragSession = remember { intArrayOf(0) }
+    val dragEnabled = !isConnecting && !editingAddress && !bodyPickerOpen
+    val follow = remember {
+        derivedStateOf {
+            if (dragActive.value) {
+                (indicatorPos.value - currentLinkState.value.ordinal).coerceIn(-1f, 1f)
+            } else {
+                0f
+            }
+        }
+    }
+
+    LaunchedEffect(state.link, dragEnabled, reduceMotion) {
+        if (!dragEnabled) dragActive.value = false
+        val target = state.link.ordinal.toFloat()
+        val velocity = pendingVelocity[0]
+        pendingVelocity[0] = Float.NaN
+        if (reduceMotion) {
+            indicatorPos.snapTo(target)
+        } else if (velocity.isNaN()) {
+            indicatorPos.animateTo(
+                targetValue = target,
+                animationSpec = spring(dampingRatio = 0.84f, stiffness = 560f)
+            )
+        } else {
+            indicatorPos.animateTo(
+                targetValue = target,
+                animationSpec = spring(dampingRatio = 0.84f, stiffness = 560f),
+                initialVelocity = velocity
+            )
+        }
+    }
+
     BoxWithConstraints(
         modifier = modifier.fillMaxSize().background(RollPalette.Paper)
-            .pointerInput(state.link) {
+            .pointerInput(dragEnabled) {
+                if (!dragEnabled) return@pointerInput
+                val maxIndex = Link.entries.lastIndex
+                val maxPos = maxIndex.toFloat()
+                val velocityTracker = VelocityTracker()
+                var startIndex = 0
+                var dragStartPos = 0f
+                var currentPos = 0f
+                var session = 0
+
+                fun settleBack(target: Float, velocity: Float) {
+                    val activeSession = session
+                    scope.launch {
+                        try {
+                            if (reduceMotionState.value) {
+                                indicatorPos.snapTo(target)
+                            } else {
+                                indicatorPos.animateTo(
+                                    targetValue = target,
+                                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 560f),
+                                    initialVelocity = velocity
+                                )
+                            }
+                        } finally {
+                            if (dragSession[0] == activeSession) {
+                                dragActive.value = false
+                            }
+                        }
+                    }
+                }
+
                 detectHorizontalDragGestures(
-                    onDragStart = { drag = 0f },
-                    onDragCancel = { drag = 0f },
+                    onDragStart = {
+                        startIndex = currentLinkState.value.ordinal
+                        dragStartPos = indicatorPos.value
+                        currentPos = dragStartPos
+                        velocityTracker.resetTracking()
+                        session = ++dragSession[0]
+                        dragActive.value = true
+                        scope.launch { indicatorPos.stop() }
+                    },
+                    onDragCancel = {
+                        settleBack(currentLinkState.value.ordinal.toFloat(), 0f)
+                    },
                     onHorizontalDrag = { change, distance ->
                         change.consume()
-                        drag = (drag - distance / size.width.coerceAtLeast(1)).coerceIn(-1f, 1f)
+                        velocityTracker.addPosition(change.uptimeMillis, change.position)
+                        val span = (size.width * 0.72f).coerceAtLeast(1f)
+                        val rawStep = -distance / span
+                        val noMotion = reduceMotionState.value
+                        val atEdge = (currentPos <= 0f && rawStep < 0f) || (currentPos >= maxPos && rawStep > 0f)
+                        val step = if (atEdge) {
+                            if (noMotion) 0f else rawStep * 0.24f
+                        } else {
+                            rawStep
+                        }
+                        val minBound = if (noMotion) 0f else -0.16f
+                        val maxBound = if (noMotion) maxPos else maxPos + 0.16f
+                        currentPos = (currentPos + step).coerceIn(minBound, maxBound)
+                        val nextPos = currentPos
+                        scope.launch { indicatorPos.snapTo(nextPos) }
                     },
                     onDragEnd = {
-                        val shift = when {
-                            drag > 0.115f -> 1
-                            drag < -0.115f -> -1
-                            else -> 0
+                        val span = (size.width * 0.72f).coerceAtLeast(1f)
+                        val velocityX = velocityTracker.calculateVelocity().x
+                        val gestureDelta = currentPos - dragStartPos
+                        val targetIndex = when {
+                            abs(currentPos - startIndex) > 1.2f && abs(gestureDelta) > 0.4f -> currentPos.roundToInt()
+                            gestureDelta > 0.15f || (velocityX < -380f && gestureDelta > 0.025f) -> startIndex + 1
+                            gestureDelta < -0.15f || (velocityX > 380f && gestureDelta < -0.025f) -> startIndex - 1
+                            else -> startIndex
+                        }.coerceIn(0, maxIndex)
+
+                        if (targetIndex != startIndex) {
+                            val dir = (targetIndex - startIndex).toFloat()
+                            val rawVelocity = (-velocityX / span).coerceIn(-5f, 5f)
+                            pendingVelocity[0] = if (rawVelocity * dir > 0f) rawVelocity else 0f
+                            dragActive.value = false
+                            chooseLinkState.value(Link.entries[targetIndex])
+                        } else {
+                            val backDir = startIndex - currentPos
+                            val rawVelocity = (-velocityX / span).coerceIn(-3f, 3f)
+                            val backVelocity = if (rawVelocity * backDir > 0f) rawVelocity else 0f
+                            settleBack(startIndex.toFloat(), backVelocity)
                         }
-                        drag = 0f
-                        if (shift != 0) Link.entries.getOrNull(state.link.ordinal + shift)?.let(actions::choose)
                     }
                 )
             }
     ) {
         val isLandscape = maxWidth > maxHeight && maxHeight < 500.dp
         val compact = maxHeight < 650.dp
+        val dockPadding = if (maxWidth < 360.dp) 14.dp else 20.dp
         val logoSize = if (isLandscape) 30.sp else if (maxWidth < 340.dp) 35.sp else 42.sp
         val pad = if (maxWidth < 380.dp || isLandscape) 18.dp else 24.dp
         val label = when {
@@ -161,25 +279,9 @@ internal fun ConnectScreen(
                         RollPortWordmark(fontSize = logoSize)
                         StatusBadgeLine(phase = state.phase, link = state.link)
                     }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        if (isError) RollCircleIconButton(onClick = triggerConnect, enabled = !isConnecting, size = 34.dp) {
+                    if (isError) {
+                        RollCircleIconButton(onClick = triggerConnect, enabled = !isConnecting, size = 34.dp) {
                             RollIcons.Refresh(color = RollPalette.Ink, size = 16.dp)
-                        }
-                        Box {
-                            var menu by remember { mutableStateOf(false) }
-                            RollCircleIconButton(
-                                onClick = { menu = true },
-                                size = 34.dp,
-                                modifier = Modifier.semantics { contentDescription = "更多选项" }
-                            ) {
-                                Canvas(Modifier.size(18.dp)) {
-                                    for (i in -1..1) drawCircle(RollPalette.Ink, 1.4.dp.toPx(), center + Offset(i * 5.dp.toPx(), 0f))
-                                }
-                            }
-                            if (menu) AlbumMenu(above = false, dismiss = { menu = false }) {
-                                MenuRow("保存位置", icon = { FolderGlyph(it) }) { menu = false; onLocation() }
-                                MenuRow("连接日志", icon = { RollIcons.Terminal(it) }) { menu = false; onOpenDiagnostics() }
-                            }
                         }
                     }
                 }
@@ -271,8 +373,13 @@ internal fun ConnectScreen(
                         }
 
                         ConnectAction(label, !isConnecting, triggerConnect)
-                        FloatingLinkDock(
-                            selected = state.link, onSelect = actions::choose, drag = follow.value,
+                        ConnectBottomDock(
+                            selected = state.link,
+                            onSelect = actions::choose,
+                            position = indicatorPos.asState(),
+                            enabled = !isConnecting,
+                            onSettings = onSettings,
+                            compact = true,
                             modifier = Modifier.padding(bottom = 4.dp)
                         )
                     }
@@ -308,22 +415,9 @@ internal fun ConnectScreen(
                     RollPortWordmark(fontSize = logoSize)
                     StatusBadgeLine(phase = state.phase, link = state.link)
                 }
-                Row(horizontalArrangement = Arrangement.spacedBy(9.dp), verticalAlignment = Alignment.CenterVertically) {
-                    if (isError) RollCircleIconButton(onClick = triggerConnect, enabled = !isConnecting) {
+                if (isError) {
+                    RollCircleIconButton(onClick = triggerConnect, enabled = !isConnecting) {
                         RollIcons.Refresh(color = RollPalette.Ink, size = 18.dp)
-                    }
-                    Box {
-                        var menu by remember { mutableStateOf(false) }
-                        RollCircleIconButton(onClick = { menu = true },
-                            modifier = Modifier.semantics { contentDescription = "更多选项" }) {
-                            Canvas(Modifier.size(20.dp)) {
-                                for (i in -1..1) drawCircle(RollPalette.Ink, 1.5.dp.toPx(), center + Offset(i * 5.5.dp.toPx(), 0f))
-                            }
-                        }
-                        if (menu) AlbumMenu(above = false, dismiss = { menu = false }) {
-                            MenuRow("保存位置", icon = { FolderGlyph(it) }) { menu = false; onLocation() }
-                            MenuRow("连接日志", icon = { RollIcons.Terminal(it) }) { menu = false; onOpenDiagnostics() }
-                        }
                     }
                 }
             }
@@ -399,9 +493,16 @@ internal fun ConnectScreen(
                 horizontalAlignment = Alignment.CenterHorizontally) {
                 ConnectAction(label, !isConnecting, triggerConnect)
                 Spacer(Modifier.height(if (compact) 18.dp else 34.dp))
-                FloatingLinkDock(
-                    selected = state.link, onSelect = actions::choose, drag = follow.value,
-                    modifier = Modifier.padding(horizontal = 20.dp).padding(bottom = if (compact) 10.dp else 18.dp)
+                ConnectBottomDock(
+                    selected = state.link,
+                    onSelect = actions::choose,
+                    position = indicatorPos.asState(),
+                    enabled = !isConnecting,
+                    onSettings = onSettings,
+                    compact = compact,
+                    modifier = Modifier
+                        .padding(horizontal = dockPadding)
+                        .padding(bottom = if (compact) 10.dp else 18.dp)
                 )
             }
         }
@@ -488,7 +589,7 @@ private fun UsbGuideSection() {
         modifier = Modifier.width(241.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
-        StepLine(number = "01", text = "打开相机，确认已插入存储卡")
+        StepLine(number = "01", text = "确认插卡后打开相机")
         StepLine(number = "02", text = "用数据线连接相机和手机")
     }
 }
@@ -720,12 +821,52 @@ private fun StepLine(
 }
 
 @Composable
+private fun ConnectBottomDock(
+    selected: Link,
+    onSelect: (Link) -> Unit,
+    position: State<Float>,
+    enabled: Boolean,
+    onSettings: () -> Unit,
+    compact: Boolean,
+    modifier: Modifier = Modifier
+) {
+    BoxWithConstraints(
+        modifier = modifier.widthIn(max = 396.dp).fillMaxWidth(),
+        contentAlignment = Alignment.Center
+    ) {
+        val tight = compact || maxWidth < 332.dp
+        val settingsSize = if (tight) 46.dp else 50.dp
+        val gap = if (maxWidth < 300.dp) 6.dp else if (tight) 8.dp else 10.dp
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(gap, Alignment.CenterHorizontally),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            SettingsEntry(
+                onClick = onSettings,
+                size = settingsSize,
+                enabled = enabled
+            )
+            FloatingLinkDock(
+                selected = selected,
+                onSelect = onSelect,
+                position = position,
+                enabled = enabled,
+                modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
 private fun FloatingLinkDock(
     selected: Link,
     onSelect: (Link) -> Unit,
-    drag: Float,
+    position: State<Float>,
+    enabled: Boolean,
     modifier: Modifier = Modifier
 ) {
+    val reduceMotion = LocalReduceMotion.current
     Surface(
         modifier = modifier
             .widthIn(max = 336.dp)
@@ -740,45 +881,72 @@ private fun FloatingLinkDock(
         color = RollPalette.Surface,
         border = BorderStroke(0.8.dp, RollPalette.Border)
     ) {
-        BoxWithConstraints(Modifier.fillMaxWidth().padding(5.dp)) {
-            val position = animateFloatAsState(
-                targetValue = (selected.ordinal + drag).coerceIn(0f, 2f),
-                animationSpec = spring(dampingRatio = 0.83f, stiffness = 460f),
-                label = "connection switch"
-            )
-            val cell = (maxWidth - 8.dp) / 3f
-            Box(
-                Modifier
-                    .offset { IntOffset(((cell + 4.dp).toPx() * position.value).roundToInt(), 0) }
-                    .width(cell)
-                    .height(46.dp)
-                    .background(RollPalette.AccentSoft, CircleShape)
-            )
+        BoxWithConstraints(Modifier.fillMaxWidth()) {
+            val dockCompact = maxWidth < 276.dp
+            val dockTight = maxWidth < 236.dp
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(5.dp)
+                    .drawBehind {
+                        val maxIndex = Link.entries.lastIndex.toFloat()
+                        val pos = position.value
+                        val gapPx = 4.dp.toPx()
+                        val cellW = ((size.width - gapPx * 2f) / 3f).coerceAtLeast(0f)
+                        val overLeft = (-pos).coerceAtLeast(0f)
+                        val overRight = (pos - maxIndex).coerceAtLeast(0f)
+                        val clamped = pos.coerceIn(0f, maxIndex)
+                        val frac = if (reduceMotion) 0f else abs(clamped - clamped.roundToInt()).coerceAtMost(0.5f)
+                        val squeezeEdge = if (reduceMotion) 0f else (overLeft + overRight) * 0.14f
+                        val pillW = (cellW * (1f + frac * 0.08f - squeezeEdge)).coerceAtLeast(0f)
+                        val squeezeY = if (reduceMotion) 0f else size.height * (frac * 0.04f)
+                        val pillH = (size.height - squeezeY * 2f).coerceAtLeast(0f)
+                        val center = (cellW + gapPx) * clamped + cellW * 0.5f
+                        val left = when {
+                            overLeft > 0f -> 0f
+                            overRight > 0f -> (size.width - pillW).coerceAtLeast(0f)
+                            else -> (center - pillW * 0.5f).coerceIn(0f, (size.width - pillW).coerceAtLeast(0f))
+                        }
+                        val radius = pillH * 0.5f
+                        drawRoundRect(
+                            color = RollPalette.AccentSoft,
+                            topLeft = Offset(left, squeezeY),
+                            size = Size(pillW, pillH),
+                            cornerRadius = CornerRadius(radius, radius)
+                        )
+                    },
                 horizontalArrangement = Arrangement.spacedBy(4.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 DockSegment(
                     label = "USB",
                     selected = selected == Link.USB,
+                    enabled = enabled,
                     onClick = { onSelect(Link.USB) },
                     modifier = Modifier.weight(1f),
-                    link = Link.USB
+                    link = Link.USB,
+                    compact = dockCompact,
+                    tight = dockTight
                 )
                 DockSegment(
                     label = "Wi-Fi",
                     selected = selected == Link.WIFI,
+                    enabled = enabled,
                     onClick = { onSelect(Link.WIFI) },
                     modifier = Modifier.weight(1f),
-                    link = Link.WIFI
+                    link = Link.WIFI,
+                    compact = dockCompact,
+                    tight = dockTight
                 )
                 DockSegment(
                     label = "蓝牙",
                     selected = selected == Link.BLE,
+                    enabled = enabled,
                     onClick = { onSelect(Link.BLE) },
                     modifier = Modifier.weight(1f),
-                    link = Link.BLE
+                    link = Link.BLE,
+                    compact = dockCompact,
+                    tight = dockTight
                 )
             }
         }
@@ -789,37 +957,79 @@ private fun FloatingLinkDock(
 private fun DockSegment(
     label: String,
     selected: Boolean,
+    enabled: Boolean,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
-    link: Link
+    link: Link,
+    compact: Boolean = false,
+    tight: Boolean = false
 ) {
+    val reduceMotion = LocalReduceMotion.current
     val tint by animateColorAsState(
-        if (selected) RollPalette.Accent else RollPalette.InkSecondary, tween(180), label = "link color"
+        targetValue = if (selected) RollPalette.Accent else RollPalette.InkSecondary,
+        animationSpec = tween(if (reduceMotion) 0 else 160),
+        label = "link color"
     )
-    val emphasis = animateFloatAsState(
-        if (selected) 1.075f else 1f, spring(0.56f, 520f), label = "link icon"
-    )
+    val pulse = remember { Animatable(1f) }
+    var wasSelected by remember { mutableStateOf(selected) }
+    LaunchedEffect(selected, reduceMotion) {
+        if (selected && !wasSelected && !reduceMotion) {
+            pulse.snapTo(0.92f)
+            pulse.animateTo(1f, spring(dampingRatio = 0.52f, stiffness = 620f))
+        } else {
+            pulse.snapTo(1f)
+        }
+        wasSelected = selected
+    }
+    val iconSize = when {
+        tight -> 15.dp
+        compact -> 17.dp
+        else -> 19.dp
+    }
+    val iconGap = when {
+        tight -> 3.dp
+        compact -> 4.dp
+        else -> 5.dp
+    }
+    val horizontalPad = when {
+        tight -> 2.dp
+        compact -> 4.dp
+        else -> 6.dp
+    }
+    val textSize = when {
+        tight -> 12.sp
+        compact -> 12.5.sp
+        else -> 13.sp
+    }
 
     Row(
         modifier = modifier
-            .height(46.dp)
+            .heightIn(min = 46.dp)
             .clip(RoundedCornerShape(24.dp))
-            .selectable(selected = selected, role = Role.Tab, onClick = onClick)
-            .padding(horizontal = 8.dp),
+            .selectable(
+                selected = selected,
+                enabled = enabled,
+                role = Role.Tab,
+                onClick = onClick
+            )
+            .graphicsLayer { alpha = if (enabled || selected) 1f else 0.48f }
+            .padding(horizontal = horizontalPad, vertical = 6.dp),
         horizontalArrangement = Arrangement.Center,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Box(Modifier.graphicsLayer { scaleX = emphasis.value; scaleY = emphasis.value }) {
-            LinkGlyph(link, tint, selected, Modifier.size(19.dp))
+        Box(Modifier.graphicsLayer { scaleX = pulse.value; scaleY = pulse.value }) {
+            LinkGlyph(link, tint, selected, Modifier.size(iconSize))
         }
-        Spacer(modifier = Modifier.width(6.dp))
+        Spacer(modifier = Modifier.width(iconGap))
         Text(
             text = label,
             color = tint,
-            fontSize = 13.sp,
+            fontSize = textSize,
             fontFamily = RollSans,
             fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-            maxLines = 1
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis
         )
     }
 }

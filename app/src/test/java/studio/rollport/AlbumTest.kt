@@ -13,6 +13,156 @@ class AlbumTest {
         snapshot()
     }
 
+    @Test fun reconnectPublishesEveryNewShotAcrossBlockBoundaries() {
+        for (cachedCount in listOf(127, 128, 129, 255, 256, 257)) {
+            val index = ShotIndex()
+            val cached = (cachedCount downTo 1).map { photo(it.toLong(), "OLD_$it.JPG") }
+            cached.forEach(index::add)
+            val original = index.snapshot()
+            val originalCopy = original.toList()
+            val history = mutableListOf<Pair<List<Shot>, List<Shot>>>()
+            val expected = mutableListOf<Shot>()
+            for (number in 257 downTo 1) {
+                val file = photo(1000L + number, "NEW_$number.JPG")
+                index.add(file)
+                expected.add(Shot(file.id, file))
+                val current = index.snapshot()
+                assertTrue(current is RandomAccess)
+                assertEquals(cachedCount + expected.size, current.size)
+                assertEquals(file.id, current[expected.lastIndex].id)
+                assertEquals(original.first(), current[expected.size])
+                assertEquals(original.last(), current.last())
+                if (expected.size in listOf(1, 127, 128, 129, 255, 256, 257)) {
+                    val copy = expected + originalCopy
+                    assertEquals(copy, current)
+                    assertEquals(current, copy)
+                    assertEquals(copy.hashCode(), current.hashCode())
+                    assertEquals(current, index.snapshot())
+                    assertThrows(IndexOutOfBoundsException::class.java) { current[-1] }
+                    assertThrows(IndexOutOfBoundsException::class.java) { current[current.size] }
+                    history.add(current to copy)
+                }
+            }
+            assertEquals(originalCopy, original)
+            for ((published, copy) in history) assertEquals(copy, published)
+        }
+    }
+
+    @Test fun delayedMatesOnBothSidesKeepIdsAndPublishedBlocks() {
+        val index = ShotIndex()
+        val cached = (260 downTo 1).map { photo(it.toLong(), "OLD_$it.NEF") }
+        val additions = (260 downTo 1).map { photo(1000L + it, "NEW_$it.JPG") }
+        cached.forEach(index::add)
+        val original = index.snapshot()
+        val originalCopy = original.toList()
+        additions.forEach {
+            index.add(it)
+            index.snapshot()
+        }
+        val history = mutableListOf<Pair<List<Shot>, List<Shot>>>()
+        val positions = listOf(0, 126, 127, 128, 129, 254, 255, 256, 259)
+        for (position in positions) {
+            for (old in listOf(true, false)) {
+                val file = if (old) cached[position] else additions[position]
+                val offset = if (old) additions.size + position else position
+                val before = index.snapshot()
+                history.add(before to before.toList())
+                val mate = file.copy(
+                    id = file.id + 10000L,
+                    name = file.name.substringBeforeLast('.') + if (old) ".JPG" else ".NEF",
+                    raw = !file.raw
+                )
+                index.add(mate)
+                val after = index.snapshot()
+                assertEquals(before.size, after.size)
+                assertNotEquals(before, after)
+                assertFalse(before[offset].paired)
+                assertTrue(after[offset].paired)
+                assertEquals(file.id, after[offset].id)
+                assertEquals(if (old) mate else file, after[offset].jpeg)
+                assertEquals(if (old) file else mate, after[offset].negative)
+                assertEquals(after.toList(), after)
+                assertEquals(after.toList().hashCode(), after.hashCode())
+            }
+        }
+        assertEquals(originalCopy, original)
+        assertTrue(original.none { it.paired })
+        for ((published, copy) in history) {
+            assertEquals(copy, published)
+            assertEquals(published, copy)
+        }
+        assertEquals(positions.size * 2, index.snapshot().count { it.paired })
+    }
+
+    @Test fun unorderedReconnectMatchesAnUnsegmentedImport() {
+        val index = ShotIndex()
+        val cached = (1..260).map { photo(it * 4L, "OLD_$it.JPG") }.reversed()
+        cached.forEach(index::add)
+        val original = index.snapshot()
+        val originalCopy = original.toList()
+        val additions = listOf(
+            photo(2000, "FIRST.JPG"),
+            photo(1800, "SECOND.NEF"),
+            photo(1900, "MIDDLE.JPG"),
+            photo(2200, "NEWEST.JPG"),
+            photo(1039, "INSIDE.JPG"),
+            photo(513, "BLOCK.JPG"),
+            photo(1, "LAST.JPG"),
+            photo(3000, "SECOND.JPG"),
+            photo(3001, "OLD_128.NEF"),
+            photo(3002, "EARLIER.JPG", "20261224T120000"),
+            photo(3003, "LATER.JPG", "20261228T120000")
+        )
+        val reference = ShotIndex()
+        cached.forEach(reference::add)
+        additions.forEach(reference::add)
+        val history = mutableListOf<Pair<List<Shot>, List<Shot>>>()
+        for (file in additions) {
+            index.add(file)
+            val current = index.snapshot()
+            history.add(current to current.toList())
+        }
+        val expected = reference.snapshot()
+        val actual = index.snapshot()
+        assertEquals(expected, actual)
+        assertEquals(actual, expected)
+        assertEquals(expected.hashCode(), actual.hashCode())
+        assertEquals(expected.subList(2, 265), actual.subList(2, 265))
+        assertEquals(originalCopy, original)
+        for ((published, copy) in history) assertEquals(copy, published)
+    }
+
+    @Test fun midnightPairsCanMoveInBothDirectionsAcrossTheReconnectBoundary() {
+        val index = ShotIndex()
+        index.add(photo(40, "BOUNDARY.NEF", "20261224T235959"))
+        index.add(photo(30, "OLD.JPG", "20261224T235958"))
+        val cached = index.snapshot()
+        index.add(photo(60, "NEW.JPG", "20261225T000001"))
+        index.add(photo(20, "BACK.NEF", "20261225T000000"))
+        val before = index.snapshot()
+        assertEquals(listOf(60L, 20L, 40L, 30L), before.map { it.id })
+
+        index.add(photo(400, "BOUNDARY.JPG", "20261225T000000"))
+        val forward = index.snapshot()
+        assertEquals(listOf(60L, 40L, 20L, 30L), forward.map { it.id })
+        assertEquals(400L, forward[1].cover.id)
+        assertEquals(40L, forward[1].negative?.id)
+        assertEquals(LocalDate.of(2026, 12, 25), forward[1].date)
+
+        index.add(photo(200, "BACK.JPG", "20261224T235958"))
+        val backward = index.snapshot()
+        assertEquals(listOf(60L, 40L, 30L, 20L), backward.map { it.id })
+        assertEquals(200L, backward.last().cover.id)
+        assertEquals(20L, backward.last().negative?.id)
+        assertEquals(LocalDate.of(2026, 12, 24), backward.last().date)
+        assertEquals(listOf(40L, 30L), cached.map { it.id })
+        assertFalse(cached.first().paired)
+        assertTrue(before.none { it.paired })
+        assertEquals(listOf(60L, 40L, 20L, 30L), forward.map { it.id })
+        assertFalse(forward[2].paired)
+        assertNotEquals(forward, backward)
+    }
+
     @Test fun publishedListsSurviveAppendsEarlyAndLatePairsAndChangesInOrder() {
         val index = ShotIndex()
         val history = mutableListOf<Pair<List<Shot>, List<Shot>>>()
@@ -121,6 +271,23 @@ class AlbumTest {
         assertEquals(2, group(raw, photo(2, "DSC_0001.NEF")).size)
         assertEquals(2, group(raw, photo(2, "DSC_0002.JPG")).size)
         assertEquals(1, group(raw, photo(2, "DSC_0001.JPEG", "20261226T143002")).size)
+        assertEquals(2, group(raw, photo(2, "DSC_0001.JPEG", "20261226T143003")).size)
+    }
+
+    @Test fun incompleteDatesRetainTheExistingPairingFallbackInBothOrders() {
+        for (time in listOf("", "20261226", "20260230T120000")) {
+            val jpeg = photo(1, "IMG.JPG", time)
+            val raw = photo(2, "IMG.NEF", time)
+            for (order in listOf(listOf(jpeg, raw), listOf(raw, jpeg))) {
+                val pair = group(*order.toTypedArray()).single()
+                assertEquals(order.first().id, pair.id)
+                assertEquals(jpeg, pair.cover)
+                assertEquals(raw, pair.companionRaw)
+                assertNull(pair.captured)
+                assertEquals(if (time.length == 8) LocalDate.of(2026, 12, 26) else null, pair.date)
+            }
+        }
+        assertEquals(2, group(photo(1, "IMG.NEF", "20261226"), photo(2, "IMG.JPG", "20261227")).size)
     }
 
     @Test fun jpgDefaultSkipsRawOnlyAndDualQueuePrioritizesJpegs() {

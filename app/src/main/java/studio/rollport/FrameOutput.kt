@@ -30,15 +30,19 @@ internal suspend fun pickedPreview(context: Context, uri: Uri): Preview = withCo
     Preview(Photos.rotate(image, orientation), captureInfo(metadata), false)
 }
 
+internal fun pickedPixels(context: Context, uri: Uri): FramePixels {
+    val resolver = context.contentResolver
+    val orientation = runCatching {
+        resolver.openInputStream(uri)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1) }
+    }.getOrNull() ?: 1
+    return decodeFrame(orientation) { options ->
+        resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
+    }
+}
+
 internal suspend fun exportPicked(context: Context, uri: Uri, spec: FrameSpec, info: CaptureInfo) {
     withContext(Dispatchers.IO) {
-        val resolver = context.contentResolver
-        val orientation = runCatching {
-            resolver.openInputStream(uri)?.use { ExifInterface(it).getAttributeInt(ExifInterface.TAG_ORIENTATION, 1) }
-        }.getOrNull() ?: 1
-        val pixels = decodeFrame(orientation) { options ->
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, options) }
-        }
+        val pixels = pickedPixels(context, uri)
         val name = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmss", Locale.ROOT))
         writeFrame(context, pixels, name, spec, info, null)
     }
@@ -49,6 +53,19 @@ internal suspend fun writeFrame(
     context: Context, pixels: FramePixels, stem: String, spec: FrameSpec, info: CaptureInfo, shot: Shot?,
     destination: PhotoStore = PhotoStore(context), beforePublish: suspend () -> Unit = {}
 ) {
+    renderFrame(context, pixels, spec, info, shot) { rendered ->
+        val owner = currentCoroutineContext()
+        destination.saveCopy(stem, info.taken ?: shot?.captured, beforePublish) { out ->
+            requireTransfer(rendered.compress(Bitmap.CompressFormat.JPEG, 96, out), "无法编码 JPG")
+            owner.ensureActive()
+        }
+    }
+}
+
+internal suspend fun renderFrame(
+    context: Context, pixels: FramePixels, spec: FrameSpec, info: CaptureInfo, shot: Shot?,
+    consume: suspend (Bitmap) -> Unit
+) {
     val owner = currentCoroutineContext()
     val rendered = try {
         owner.ensureActive()
@@ -58,10 +75,7 @@ internal suspend fun writeFrame(
     }
     try {
         owner.ensureActive()
-        destination.saveCopy(stem, info.taken ?: shot?.captured, beforePublish) { out ->
-            requireTransfer(rendered.compress(Bitmap.CompressFormat.JPEG, 96, out), "无法编码 JPG")
-            owner.ensureActive()
-        }
+        consume(rendered)
     } finally {
         rendered.recycle()
     }

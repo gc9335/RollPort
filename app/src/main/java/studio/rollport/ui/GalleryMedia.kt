@@ -1,12 +1,12 @@
 package studio.rollport.ui
 
 import android.graphics.Bitmap
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.Animatable
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.*
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -15,7 +15,10 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.geometry.Rect
 import androidx.compose.ui.geometry.RoundRect
 import androidx.compose.ui.graphics.Brush
@@ -23,8 +26,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Path
+import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.clipRect
 import androidx.compose.ui.graphics.graphicsLayer
@@ -220,6 +225,15 @@ private fun TileImage(bitmap: Bitmap, name: String, modifier: Modifier) {
     }
 }
 
+private class TileMotionState(selected: Boolean, selectionMode: Boolean) {
+    var lastSelected = selected
+    var lastMode = selectionMode
+    var drawingCheck = selected
+    var selectProgress by mutableFloatStateOf(if (selected) 1f else 0f)
+    var modeProgress by mutableFloatStateOf(if (selectionMode) 1f else 0f)
+    var animating by mutableStateOf(false)
+}
+
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 internal fun PhotoGridTile(
@@ -231,30 +245,104 @@ internal fun PhotoGridTile(
 ) {
     val compact = columns > 3
     val tiny = columns >= 7
-    val shape = remember(columns) {
-        RoundedCornerShape(
-            when {
-                columns <= 2 -> 12.dp
-                columns == 3 -> 7.dp
-                columns <= 5 -> 4.dp
-                else -> 2.dp
-            }
-        )
-    }
+    val cornerDp = when { columns <= 2 -> 12.dp; columns == 3 -> 7.dp; columns <= 5 -> 4.dp; else -> 2.dp }
+    val shape = remember(cornerDp) { RoundedCornerShape(cornerDp) }
     val pad = if (compact) 3.dp else 6.dp
-    val sizedModifier = if (tileHeight != null) {
-        modifier.fillMaxWidth().height(tileHeight)
-    } else {
-        modifier.aspectRatio(1f)
+    val reduceMotion = LocalReduceMotion.current
+    val burstView = LocalBurstView.current
+    val burstCount = burstView?.groups?.get(shot.id)?.size ?: 0
+    val isBurstCover = burstCount > 1
+    val burstFolded = isBurstCover && burstView != null && burstView.isFolded(shot.id)
+    val burstToggle = if (isBurstCover && !selectionMode && !burstFolded) LocalBurstToggle.current else null
+    val animateMode = !tiny && !dense
+    val motion = remember(shot) { TileMotionState(selected, selectionMode) }
+    val selChanged = motion.lastSelected != selected
+    val modeChanged = motion.lastMode != selectionMode
+    if ((reduceMotion || (modeChanged && !selChanged && !animateMode)) && (selChanged || modeChanged || motion.animating)) {
+        SideEffect {
+            motion.lastSelected = selected; motion.lastMode = selectionMode; motion.drawingCheck = selected
+            motion.selectProgress = if (selected) 1f else 0f; motion.modeProgress = if (selectionMode) 1f else 0f
+            motion.animating = false
+        }
     }
+    if (!reduceMotion && (selChanged || (modeChanged && animateMode) || motion.animating)) {
+        LaunchedEffect(shot, selected, selectionMode) {
+            motion.animating = true
+            val prevSel = motion.lastSelected; val prevMode = motion.lastMode
+            motion.lastSelected = selected; motion.lastMode = selectionMode; motion.drawingCheck = selected
+            val targetSel = if (selected) 1f else 0f; val targetMode = if (selectionMode) 1f else 0f
+            val startSel = motion.selectProgress.coerceIn(0f, 1f); val startMode = motion.modeProgress
+            if (!animateMode) motion.modeProgress = targetMode
+            val runSel = prevSel != selected || startSel != targetSel
+            val runMode = animateMode && (prevMode != selectionMode || startMode != targetMode)
+            when {
+                runSel && runMode && selected && selectionMode -> animate(startSel, 1f, animationSpec = spring(0.60f, 540f)) { v, _ ->
+                    motion.selectProgress = v; motion.modeProgress = maxOf(startMode, v.coerceIn(0f, 1f))
+                }
+                runSel && runMode -> animate(0f, 1f, animationSpec = tween(130)) { t, _ ->
+                    motion.selectProgress = startSel + (targetSel - startSel) * t
+                    motion.modeProgress = startMode + (targetMode - startMode) * t
+                }
+                runSel -> animate(startSel, targetSel, animationSpec = if (selected && !tiny) spring(0.60f, 540f) else tween(if (tiny) 105 else 140)) { v, _ ->
+                    motion.selectProgress = v
+                }
+                runMode -> animate(startMode, targetMode, animationSpec = tween(if (selectionMode) 140 else 110)) { v, _ ->
+                    motion.modeProgress = v
+                }
+            }
+            motion.selectProgress = targetSel; motion.modeProgress = targetMode; motion.animating = false
+        }
+    }
+    val sizedModifier = if (tileHeight != null) modifier.fillMaxWidth().height(tileHeight) else modifier.aspectRatio(1f)
+    val interactionSource = remember { MutableInteractionSource() }
     Box(
         sizedModifier
-            .graphicsLayer {
-                this.shape = shape
-                clip = true
+            .graphicsLayer { this.shape = shape; clip = true }
+            .combinedClickable(interactionSource = interactionSource, indication = null, onClick = onClick, onLongClick = onLongClick, role = Role.Button)
+            .drawWithContent {
+                drawContent()
+                val rawSp = if (reduceMotion) (if (selected) 1f else 0f) else motion.selectProgress
+                val sp = rawSp.coerceIn(0f, 1f)
+                val mp = (if (reduceMotion || !animateMode) (if (selectionMode) 1f else 0f) else motion.modeProgress).coerceIn(0f, 1f)
+                if (sp > 0.001f) {
+                    drawRect(RollPalette.Accent, alpha = 0.12f * sp)
+                    val edgePx = (when { tiny -> 1.25.dp; compact -> 1.5.dp; else -> 1.75.dp }).toPx()
+                    if (size.minDimension > edgePx) {
+                        val half = edgePx * 0.5f
+                        val r = (cornerDp.toPx() - half).coerceAtLeast(0f)
+                        drawRoundRect(
+                            RollPalette.Accent, Offset(half, half), Size(size.width - edgePx, size.height - edgePx),
+                            CornerRadius(r, r), alpha = sp, style = Stroke(edgePx)
+                        )
+                    }
+                }
+                val badgeAlpha = maxOf(mp, sp)
+                if (badgeAlpha > 0.001f) {
+                    val baseR = (when { tiny -> 13.dp; compact -> 15.dp; else -> 21.dp }).toPx() * 0.5f
+                    val padPx = pad.toPx()
+                    val cx = size.width - padPx - baseR; val cy = padPx + baseR; val center = Offset(cx, cy)
+                    val r = baseR * (0.76f + 0.24f * badgeAlpha) * (1f + (rawSp - 1f).coerceAtLeast(0f) * 1.15f)
+                    drawCircle(Color(0x4A191918), r, center, alpha = badgeAlpha * (1f - sp * 0.75f))
+                    if (sp > 0.001f) drawCircle(RollPalette.Accent, r * (0.42f + 0.58f * sp), center, alpha = sp * badgeAlpha)
+                    val ringPx = (if (compact) 1.dp else 1.35.dp).toPx()
+                    drawCircle(Color.White, r - ringPx * 0.5f, center, alpha = badgeAlpha * (0.88f + 0.12f * sp), style = Stroke(ringPx))
+                    val checkT = ((sp - 0.12f) / 0.88f).coerceIn(0f, 1f)
+                    val checkAlpha = checkT * badgeAlpha
+                    if (checkAlpha > 0.01f) {
+                        val drawT = if (motion.drawingCheck) checkT else 1f
+                        val x0 = cx - r * 0.36f; val y0 = cy + r * 0.02f
+                        val x1 = cx - r * 0.10f; val y1 = cy + r * 0.28f
+                        val x2 = cx + r * 0.37f; val y2 = cy - r * 0.25f
+                        val t1 = (drawT / 0.35f).coerceIn(0f, 1f)
+                        val strokeW = (if (compact) 1.35.dp else 1.8.dp).toPx()
+                        drawLine(RollPalette.OnDark, Offset(x0, y0), Offset(x0 + (x1 - x0) * t1, y0 + (y1 - y0) * t1), strokeW, StrokeCap.Round, alpha = checkAlpha)
+                        if (drawT > 0.35f) {
+                            val t2 = ((drawT - 0.35f) / 0.65f).coerceIn(0f, 1f)
+                            drawLine(RollPalette.OnDark, Offset(x1, y1), Offset(x1 + (x2 - x1) * t2, y1 + (y2 - y1) * t2), strokeW, StrokeCap.Round, alpha = checkAlpha)
+                        }
+                    }
+                }
             }
-            .then(if (selected) Modifier.border(2.dp, RollPalette.Accent, shape) else Modifier)
-            .combinedClickable(onClick = onClick, onLongClick = onLongClick, role = Role.Button)
     ) {
         Thumbnail(shot, session, cache, actions, Modifier.fillMaxSize(), dense = dense)
         if (shot.negative != null && !tiny && !(selectionMode && compact)) {
@@ -277,32 +365,7 @@ internal fun PhotoGridTile(
                 fontWeight = FontWeight.Bold
             )
         }
-        if (selectionMode) {
-            val badgeScale = animateFloatAsState(
-                if (selected) 1.08f else 0.92f,
-                spring(0.62f, 560f),
-                label = "selection badge"
-            )
-            Box(
-                Modifier
-                    .align(Alignment.TopEnd)
-                    .padding(pad)
-                    .size(if (compact) 15.dp else 21.dp)
-                    .graphicsLayer {
-                        scaleX = badgeScale.value
-                        scaleY = badgeScale.value
-                    }
-                    .clip(CircleShape)
-                    .background(if (selected) RollPalette.Accent else Color(0x55FFFFFF))
-                    .border(1.25.dp, Color.White, CircleShape),
-                contentAlignment = Alignment.Center
-            ) {
-                AnimatedVisibility(selected, enter = checkEnter, exit = checkExit) {
-                    RollIcons.Check(RollPalette.OnDark, size = if (compact) 9.dp else 12.dp)
-                }
-            }
-        }
-        if (saved && !selectionMode) {
+        if ((saved || rawSaved) && !selectionMode && !burstFolded) {
             Row(
                 Modifier
                     .align(Alignment.BottomEnd)
@@ -312,13 +375,38 @@ internal fun PhotoGridTile(
                 verticalAlignment = Alignment.CenterVertically
             ) {
                 RollIcons.Check(RollPalette.OnDark, size = if (compact) 8.dp else 11.dp)
-                if (!compact && shot.paired && !rawSaved) {
+                val partialTag = when {
+                    compact || !shot.paired -> null
+                    saved && !rawSaved -> " JPG"
+                    !saved && rawSaved -> {
+                        val rawTag = if (shot.files(studio.rollport.DownloadFormat.BOTH).any {
+                                it.raw && it.name.endsWith(".nef", ignoreCase = true)
+                            }) "NEF" else "RAW"
+                        " $rawTag"
+                    }
+                    else -> null
+                }
+                if (partialTag != null) {
                     Text(
-                        " JPG", fontSize = 9.sp, lineHeight = 11.sp, color = Color.White,
+                        partialTag, fontSize = 9.sp, lineHeight = 11.sp, color = Color.White,
                         fontWeight = FontWeight.SemiBold
                     )
                 }
             }
+        }
+        if (isBurstCover) {
+            BurstBadge(
+                shotId = shot.id,
+                count = burstCount,
+                folded = burstFolded,
+                selectionMode = selectionMode,
+                compact = compact,
+                tiny = tiny,
+                pad = pad,
+                reduceMotion = reduceMotion,
+                onCollapse = { burstToggle?.invoke(shot.id) },
+                modifier = Modifier.align(Alignment.BottomStart)
+            )
         }
     }
 }

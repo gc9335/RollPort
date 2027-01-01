@@ -3,13 +3,16 @@ package studio.rollport
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.FileOutputStream
 import java.io.IOException
 import java.io.OutputStream
 import java.net.Socket
 import java.net.SocketException
 import java.net.SocketTimeoutException
 import java.nio.ByteBuffer
+import java.security.DigestOutputStream
 import java.util.UUID
+import java.util.concurrent.Executors
 import kotlin.concurrent.thread
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.currentCoroutineContext
@@ -27,6 +30,11 @@ internal class PtpIp private constructor(
     private val input = DataInputStream(command.getInputStream().buffered(128 * 1024))
     private val output = command.getOutputStream()
     private val scratch = ByteArray(256 * 1024)
+    private val spare = lazy { ByteArray(scratch.size) }
+    // No worker thread is started until a slow file write has actually been observed.
+    private val diskWriter = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "RollPort-write").apply { isDaemon = true }
+    }
     private var transaction = 0
     private lateinit var device: PtpDevice
     private var partial = false
@@ -34,6 +42,8 @@ internal class PtpIp private constructor(
     override val model get() = device.model
     override val identity get() = device.model + "/" + device.serial
     @Volatile private var closed = false
+    @Volatile override var mediaRevision = 0L
+        private set
     val isClosed get() = closed
 
     companion object {
@@ -89,8 +99,13 @@ internal class PtpIp private constructor(
                     val length = stream.number()
                     val type = stream.number()
                     requireTransfer(length in 8..65536)
-                    stream.readFully(ByteArray(length - 8))
-                    if (type == 13) events.getOutputStream().frame(14)
+                    val payload = ByteArray(length - 8)
+                    stream.readFully(payload)
+                    when (type) {
+                        // DevicePropChanged (battery, exposure, etc.) can fire continuously.
+                        8 -> if (payload.size < 2 || payload.little().u16() != 0x4006) mediaRevision++
+                        13 -> events.getOutputStream().frame(14)
+                    }
                 }
             } catch (_: IOException) {
                 if (!closed) close()
@@ -190,32 +205,54 @@ internal class PtpIp private constructor(
         fhdBytes += jpeg.size
     }
     private val unavailablePreviews = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    // Guarded by the same session mutex as all other PTP reads. These bytes live
+    // only until the grid asks for them. A full refresh may reuse old handles.
+    private val openingPreviews = mutableMapOf<Int, ByteArray>()
+
+    fun primeCompact(handle: Int) {
+        if (handle in openingPreviews || 0x90c4 !in device.operations || 0x90c4 in unavailablePreviews) return
+        val jpeg = try {
+            picture(handle, dense = true)
+        } catch (_: CameraResponse) {
+            // Optional preview refused, including DeviceBusy. Normal visible
+            // reads can retry or choose a different representation.
+            null
+        }
+        if (jpeg != null && jpeg.size <= 256 * 1024) openingPreviews[handle] = jpeg
+    }
+
     override val canUpgradeThumbnail get() = 0x920f in device.operations && 0x920f !in unavailablePreviews
     private val embeddedAngles = java.util.concurrent.ConcurrentHashMap<Int, Int>()
     override fun knownOrientation(handle: Int) = embeddedAngles[handle]
 
     override fun handles(): IntArray {
         storageByHandle.clear()
+        openingPreviews.clear()
         exifEnds.clear()
         pendingJpegHeaders.clear()
         recentFhd.clear()
         fhdBytes = 0
         embeddedAngles.clear()
+        val ids = liveHandles()
+        if (sta) log("STA 读卡 · ${ids.size} 个对象")
+        return ids
+    }
+
+    // Polling for new files must not evict the viewer's staged previews and orientation metadata.
+    override fun liveHandles(): IntArray {
         val storage = data(0x1004, 65536).ids()
         val result = ArrayList<Int>()
         for (id in storage) {
             if (id and 0xffff == 0) continue // slot without media
             try {
                 val ids = data(0x1007, 4_000_004, id, 0, 0).ids()
-                ids.forEach {
-                    result.add(it)
-                    if (sta) storageByHandle[it] = id
-                }
+                if (sta) ids.forEach { storageByHandle[it] = id }
+                if (storage.size == 1) return ids
+                ids.forEach { result.add(it) }
             } catch (e: CameraResponse) {
                 if (e.code != 0x2013) throw e // StoreNotAvailable
             }
         }
-        if (sta) log("STA 读卡 · ${result.size} 个对象")
         return result.toIntArray()
     }
 
@@ -323,8 +360,10 @@ internal class PtpIp private constructor(
     override fun largeThumbnail(handle: Int): ByteArray? = picture(handle, false)
 
     private fun picture(handle: Int, dense: Boolean): ByteArray? {
+        val compact = openingPreviews.remove(handle)
         if (!dense) recentFhd[handle]?.let { return it }
         for (op in if (dense) listOf(0x90c4) else listOf(0x920f, 0x90c4)) {
+            if (op == 0x90c4 && compact != null) return compact
             if (op !in device.operations || op in unavailablePreviews) continue
             try {
                 val bytes = data(op, 12 * 1024 * 1024, handle)
@@ -349,9 +388,16 @@ internal class PtpIp private constructor(
         }
     }
 
-    override fun copy(photo: Photo, output: OutputStream, progress: (Long) -> Unit) {
+    val canReadRanges get() = partial || extended
+
+    override fun copy(photo: Photo, output: OutputStream, progress: (Long) -> Unit) =
+        copyFrom(photo, output, 0L, progress)
+
+    /** The caller has already written [start] bytes from this exact session and object. */
+    fun copyFrom(photo: Photo, output: OutputStream, start: Long, progress: (Long) -> Unit) {
+        require(start in 0..photo.size && (start == 0L || canReadRanges))
         val handle = photo.id.toInt()
-        var offset = 0L
+        var offset = start
         // Report committed writes within each request. On cancellation drain just
         // this PTP transaction before leaving, so the next selection can reuse it.
         while ((partial || extended) && offset < photo.size) {
@@ -414,7 +460,12 @@ internal class PtpIp private constructor(
         var retries = 0
         while (true) {
             try {
-                return readTransaction(op, params, target, limit, progress)
+                // Only local file sinks can be written off-thread. The camera still has one
+                // reader, one transaction and at most one disk write in flight.
+                val writer = if (limit >= 1024 * 1024 && (target is FileOutputStream || target is DigestOutputStream)) {
+                    FileBlocks(target, spare, diskWriter, progress)
+                } else null
+                return writer.use { readTransaction(op, params, target, limit, progress, it) }
             } catch (e: CameraResponse) {
                 if (e.code != 0x2019 || retries >= 3) throw e
                 Thread.sleep(100L shl retries++)
@@ -426,7 +477,10 @@ internal class PtpIp private constructor(
         }
     }
 
-    private fun readTransaction(op: Int, params: IntArray, target: OutputStream, limit: Long, progress: (Long) -> Unit): Long {
+    private fun readTransaction(
+        op: Int, params: IntArray, target: OutputStream, limit: Long, progress: (Long) -> Unit,
+        writer: FileBlocks?
+    ): Long {
         val id = transaction++
         val payload = le(10 + params.size * 4).putInt(1).putShort(op.toShort()).putInt(id)
         params.forEach { payload.putInt(it) }
@@ -434,6 +488,7 @@ internal class PtpIp private constructor(
         var expected: Long? = null
         var received = 0L
         var buffered = 0
+        var block = scratch
         var ended = false
         while (true) {
             val length = input.number().toLong() and 0xffffffffL
@@ -453,25 +508,30 @@ internal class PtpIp private constructor(
                     val declared = expected ?: throw IOException("缺少数据起始包")
                     requireTransfer(received + left <= limit && (declared == -1L || received + left <= declared))
                     while (left > 0) {
-                        val n = minOf(left, (scratch.size - buffered).toLong()).toInt()
+                        val n = minOf(left, (block.size - buffered).toLong()).toInt()
                         if (target is Payload && declared >= 0L) target.receive(input, n)
                         else {
                             // PTP packets can be only a few KiB. Reuse the existing
                             // scratch space and coalesce adjacent writes to MediaStore.
-                            input.readFully(scratch, buffered, n)
+                            input.readFully(block, buffered, n)
                             buffered += n
                         }
                         left -= n
                         received += n
-                        if (buffered == scratch.size) {
-                            target.write(scratch, 0, buffered)
+                        if (buffered == block.size) {
+                            if (writer != null) {
+                                block = writer.submit(block, received)
+                            } else {
+                                target.write(block, 0, buffered)
+                                progress(received)
+                            }
                             buffered = 0
-                            progress(received)
                         }
                     }
                     ended = type == 12
+                    if (ended) writer?.finish()
                     if (ended && buffered > 0) {
-                        target.write(scratch, 0, buffered)
+                        target.write(block, 0, buffered)
                         buffered = 0
                         progress(received)
                     }
@@ -502,5 +562,6 @@ internal class PtpIp private constructor(
         closed = true
         runCatching { command.close() }
         runCatching { events.close() }
+        diskWriter.shutdown()
     }
 }

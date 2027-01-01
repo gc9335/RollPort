@@ -55,14 +55,28 @@ import studio.rollport.photoDays
 import java.time.LocalDate
 import java.time.YearMonth
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.roundToInt
+
+private class EntryHistory(
+    var period: Period,
+    var overview: Boolean,
+    var focused: Boolean,
+    var month: YearMonth?
+) {
+    var entry: Animatable<Float, androidx.compose.animation.core.AnimationVector1D>? = null
+}
 
 private data class SettleSpec(
     val id: Int,
     val startScale: Float,
-    val startAlpha: Float,
     val origin: TransformOrigin,
     val durationMs: Int
+)
+
+private class GridHeadTracker(
+    var head: Long?,
+    var atTop: Boolean
 )
 
 private data class StickyZoomAnchor(
@@ -143,37 +157,77 @@ internal fun AlbumTimeline(
         }
     }
 
-    var previous by remember { mutableStateOf(period) }
-    var previousOverview by remember { mutableStateOf(overview) }
-    var previousFocused by remember { mutableStateOf(focused) }
-    var previousMonth by remember { mutableStateOf<YearMonth?>(activeMonth) }
-    val entry = remember { Animatable(0f) }
-    LaunchedEffect(period, overview, focused, activeMonth, reduceMotion) {
-        val startOffset = when {
-            period != previous -> if (period.ordinal > previous.ordinal) 1f else -1f
-            overview != previousOverview -> if (overview) -0.7f else 0.7f
-            focused != previousFocused -> if (focused) 0.7f else -0.7f
-            period == Period.MONTH && !overview && activeMonth != previousMonth && previousMonth != null -> {
-                // months 按时间倒序：旧月在右（index 更大，点左箭头「上个拍摄月」从左滑入），新月在左（点右箭头「下个拍摄月」从右滑入）
-                val oldIdx = months.indexOfFirst { it.month == previousMonth }
-                val newIdx = months.indexOfFirst { it.month == activeMonth }
-                if (oldIdx >= 0 && newIdx >= 0 && oldIdx != newIdx) {
-                    if (newIdx > oldIdx) -0.72f else 0.72f
-                } else 0f
+    // Keep the last committed tab outside snapshot state so the first frame already has its offset.
+    val history = remember(album) { EntryHistory(period, overview, focused, activeMonth) }
+    val (entry, entryDurationMs) = remember(album, period, overview, focused, activeMonth, reduceMotion) {
+        val prevPeriod = history.period
+        val prevOverview = history.overview
+        val prevFocused = history.focused
+        val prevMonth = history.month
+        val prevEntry = history.entry
+        var prevValue = 0f
+        var prevActive = false
+        val draggingNow = Snapshot.withoutReadObservation {
+            if (prevEntry != null) {
+                prevValue = prevEntry.value
+                prevActive = prevEntry.isRunning || abs(prevValue) > 0.01f
             }
+            album.swipeOffsetPx.floatValue != 0f
+        }
+        val startOffset = if (reduceMotion || draggingNow) {
+            0f
+        } else {
+            when {
+                period != prevPeriod -> if (period.ordinal > prevPeriod.ordinal) 1f else -1f
+                overview != prevOverview -> if (overview) -0.68f else 0.68f
+                focused != prevFocused -> if (focused) 0.68f else -0.68f
+                period == Period.MONTH && !overview && activeMonth != prevMonth && prevMonth != null -> {
+                    // months 按时间倒序：旧月在右（index 更大，点左箭头「上个拍摄月」从左滑入），新月在左（点右箭头「下个拍摄月」从右滑入）
+                    val oldIdx = months.indexOfFirst { it.month == prevMonth }
+                    val newIdx = months.indexOfFirst { it.month == activeMonth }
+                    if (oldIdx >= 0 && newIdx >= 0 && oldIdx != newIdx) {
+                        if (newIdx > oldIdx) -0.68f else 0.68f
+                    } else 0f
+                }
+                else -> 0f
+            }
+        }
+        val initial = when {
+            reduceMotion || draggingNow -> 0f
+            startOffset != 0f -> if (prevActive) startOffset * 0.7f else startOffset
+            prevActive -> prevValue
             else -> 0f
         }
-        previous = period
-        previousOverview = overview
-        previousFocused = focused
-        previousMonth = activeMonth
-        if (startOffset != 0f) {
-            if (reduceMotion) {
-                entry.snapTo(0f)
-            } else {
-                entry.snapTo(startOffset)
-                entry.animateTo(0f, tween(if (abs(startOffset) > 0.85f) 200 else 185, easing = FastOutSlowInEasing))
+        val durationMs = if (startOffset != 0f) {
+            if (abs(startOffset) > 0.85f) 185 else 165
+        } else {
+            110
+        }
+        Animatable(initial) to durationMs
+    }
+    SideEffect {
+        history.period = period
+        history.overview = overview
+        history.focused = focused
+        history.month = activeMonth
+        history.entry = entry
+    }
+    LaunchedEffect(album) {
+        var wasDragging = album.swipeOffsetPx.floatValue != 0f
+        androidx.compose.runtime.snapshotFlow { album.swipeOffsetPx.floatValue != 0f }
+            .collect { dragging ->
+                if (dragging && !wasDragging) {
+                    val active = history.entry
+                    if (active != null && (active.isRunning || active.value != 0f)) {
+                        active.snapTo(0f)
+                    }
+                }
+                wasDragging = dragging
             }
+    }
+    LaunchedEffect(entry) {
+        if (!reduceMotion && entry.value != 0f) {
+            entry.animateTo(0f, tween(entryDurationMs, easing = SmoothEasing))
         }
     }
 
@@ -182,10 +236,12 @@ internal fun AlbumTimeline(
             .fillMaxWidth()
             .graphicsLayer {
                 val dragX = album.swipeOffsetPx.floatValue
-                val tx = size.width * 0.11f * entry.value + dragX
+                val entryVal = entry.value
+                val maxShiftPx = minOf(size.width * 0.065f, 36f * density)
+                val tx = maxShiftPx * entryVal + dragX
                 album.timelineTranslationX = tx
                 translationX = tx
-                alpha = (1f - abs(entry.value) * 0.38f).coerceIn(0.62f, 1f)
+                alpha = if (dragX != 0f) 1f else (1f - abs(entryVal) * 0.09f).coerceIn(0.91f, 1f)
             }
     ) {
         if (overview) {
@@ -202,15 +258,66 @@ internal fun AlbumTimeline(
             val grouped = period == Period.DAY
             val groups = remember(state.shots, grouped) { photoDays(state.shots, grouped) }
             val newest = state.shots.firstOrNull()?.id
+            val headTracker = remember(grid) {
+                val initialAtTop = Snapshot.withoutReadObservation {
+                    grid.firstVisibleItemIndex == 0 &&
+                        grid.firstVisibleItemScrollOffset == 0 &&
+                        !grid.canScrollBackward
+                }
+                GridHeadTracker(newest, initialAtTop)
+            }
+            val currentSelectionMode by rememberUpdatedState(selectionMode)
+            val currentFocused by rememberUpdatedState(focused)
+            LaunchedEffect(grid) {
+                var hadScroll = false
+                snapshotFlow { grid.isScrollInProgress }.collect { scrolling ->
+                    if (scrolling) {
+                        hadScroll = true
+                    } else if (hadScroll) {
+                        hadScroll = false
+                        headTracker.atTop = Snapshot.withoutReadObservation {
+                            grid.firstVisibleItemIndex == 0 &&
+                                grid.firstVisibleItemScrollOffset == 0 &&
+                                !grid.canScrollBackward
+                        }
+                    }
+                }
+            }
             LaunchedEffect(grid, newest) {
-                val atTop = Snapshot.withoutReadObservation { !grid.canScrollBackward && !grid.isScrollInProgress }
-                if (atTop && !album.pinching && album.jump == null && album.zoomAnchor == null && !grid.isScrollInProgress) {
+                val previousHead = headTracker.head
+                headTracker.head = newest
+                val isNewHead = previousHead != null && newest != null && newest != previousHead
+                if (
+                    !isNewHead ||
+                    !headTracker.atTop ||
+                    currentSelectionMode ||
+                    currentFocused ||
+                    album.pinching ||
+                    album.jump != null ||
+                    album.zoomAnchor != null ||
+                    grid.isScrollInProgress
+                ) {
+                    return@LaunchedEffect
+                }
+                withFrameNanos { }
+                if (
+                    headTracker.atTop &&
+                    !currentSelectionMode &&
+                    !currentFocused &&
+                    !album.pinching &&
+                    album.jump == null &&
+                    album.zoomAnchor == null &&
+                    !grid.isScrollInProgress
+                ) {
                     grid.scrollToItem(0)
                 }
             }
             LaunchedEffect(grid, album.jump) {
                 val target = album.jump ?: return@LaunchedEffect
-                groups.firstOrNull { it.date == target }?.let { grid.scrollToItem(it.index) }
+                groups.firstOrNull { it.date == target }?.let {
+                    grid.scrollToItem(it.index)
+                    headTracker.atTop = it.index == 0
+                }
                 album.jump = null
             }
 
@@ -317,7 +424,7 @@ private fun DayGrid(
     modifier: Modifier = Modifier
 ) {
     val grid = album.grid
-    val rail = !selectionMode && sections.size > 1
+    val rail = actions.preferences.showTimeline && !selectionMode && sections.size > 1
     val density = album.density
     val isMosaic = album.layout == AlbumLayout.MOSAIC
     val today = remember { LocalDate.now() }
@@ -327,6 +434,7 @@ private fun DayGrid(
     val singleDay = album.focusedDay != null
     val haptic = LocalHapticFeedback.current
     val latestHaptic by rememberUpdatedState(haptic)
+    val latestVibrate by rememberUpdatedState(actions.preferences.vibrate)
     val scope = rememberCoroutineScope()
 
     val railState = rememberEdgeRailState()
@@ -341,10 +449,6 @@ private fun DayGrid(
     // 短期连续缩放稳定锚点与横竖屏往返首项记忆（非 State 引用，滚动中零重组）
     var stickyAnchor by remember(grid) { mutableStateOf<StickyZoomAnchor?>(null) }
     val rotationTracker = remember(grid) { RotationScrollTracker() }
-    var ghostSnapshot by remember(grid) { mutableStateOf<PinchGhostSnapshot?>(null) }
-    val ghostProgress = remember(grid) { Animatable(0f) }
-    val startedGhostId = remember(grid) { mutableIntStateOf(-1) }
-    var ghostJob by remember(grid) { mutableStateOf<Job?>(null) }
     val firstShotId = state.shots.firstOrNull()?.id
     // 通过协程监听 DragInteraction.Start 清理临时锚点，避免手指拖动开始/结束触发整个 DayGrid 重组
     LaunchedEffect(grid) {
@@ -353,9 +457,6 @@ private fun DayGrid(
                 stickyAnchor = null
                 rotationTracker.anchor = null
                 rotationTracker.pendingRestore = null
-                ghostJob?.cancel()
-                ghostSnapshot = null
-                startedGhostId.intValue = -1
             }
         }
     }
@@ -364,9 +465,6 @@ private fun DayGrid(
             stickyAnchor = null
             rotationTracker.anchor = null
             rotationTracker.pendingRestore = null
-            ghostJob?.cancel()
-            ghostSnapshot = null
-            startedGhostId.intValue = -1
         }
     }
     LaunchedEffect(album.jump, album.scrollTopRequest?.id) {
@@ -374,27 +472,18 @@ private fun DayGrid(
             stickyAnchor = null
             rotationTracker.anchor = null
             rotationTracker.pendingRestore = null
-            ghostJob?.cancel()
-            ghostSnapshot = null
-            startedGhostId.intValue = -1
         }
     }
     LaunchedEffect(state.session, album.layout, grouped, state.shots.size, firstShotId) {
         stickyAnchor = null
         rotationTracker.anchor = null
         rotationTracker.pendingRestore = null
-        ghostJob?.cancel()
-        ghostSnapshot = null
-        startedGhostId.intValue = -1
     }
 
     val onSeekDay: (Int) -> Unit = { dayIndex ->
         stickyAnchor = null
         rotationTracker.anchor = null
         rotationTracker.pendingRestore = null
-        ghostJob?.cancel()
-        ghostSnapshot = null
-        startedGhostId.intValue = -1
         rawSeekDay(dayIndex)
     }
 
@@ -405,6 +494,7 @@ private fun DayGrid(
     val settleSeq = remember(grid) { mutableIntStateOf(0) }
     val handledAnchorGen = remember(grid) { mutableIntStateOf(-1) }
     var settleJob by remember(grid) { mutableStateOf<Job?>(null) }
+    val pendingColumnScroll = remember(grid) { arrayOfNulls<() -> Unit>(1) }
 
     BoxWithConstraints(
         modifier
@@ -468,9 +558,6 @@ private fun DayGrid(
 
         LaunchedEffect(isLandscape) {
             stickyAnchor = null
-            ghostJob?.cancel()
-            ghostSnapshot = null
-            startedGhostId.intValue = -1
 
             val restore = rotationTracker.pendingRestore
             if (restore != null) {
@@ -528,7 +615,6 @@ private fun DayGrid(
         val latestLandscapeFactor by rememberUpdatedState(landscapeFactor)
         val latestDensityObj by rememberUpdatedState(currentDensity)
         val latestShots by rememberUpdatedState(state.shots)
-        val latestSession by rememberUpdatedState(state.session)
         val latestSections by rememberUpdatedState(sections)
         val latestFlatMosaic by rememberUpdatedState(flatMosaicCells)
         val latestGroupedMosaic by rememberUpdatedState(groupedMosaicSections)
@@ -546,12 +632,6 @@ private fun DayGrid(
             return measuredHeadingPx.intValue.takeIf { it > 0 } ?: defaultHeadingPx
         }
 
-        fun clearGhost() {
-            ghostJob?.cancel()
-            ghostSnapshot = null
-            startedGhostId.intValue = -1
-        }
-
         fun launchSettle(
             spec: SettleSpec,
             scrollTarget: Pair<Int, Int>?,
@@ -561,43 +641,67 @@ private fun DayGrid(
             anchorGen: Int?,
             updateSticky: Boolean,
             skipResidualCorrection: Boolean = false,
-            ghost: PinchGhostSnapshot? = null
+            deferInitialScroll: Boolean = false
         ) {
             settleJob?.cancel()
-            clearGhost()
+            pendingColumnScroll[0] = null
             val reduced = latestReduceMotion
-            if (!reduced && ghost != null) {
-                ghostSnapshot = ghost
-                startedGhostId.intValue = -1
-            }
-            activeSettle = if (reduced) null else spec
+            val animateSettle = !reduced && abs(spec.startScale - 1f) > 0.0015f
+            activeSettle = if (animateSettle) spec else null
             startedSettleId.intValue = -1
             settleJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                var animJob: Job? = null
+                fun isAborted(): Boolean = album.pinching || (animateSettle && activeSettle?.id != spec.id)
                 try {
+                    if (animateSettle && !isAborted()) {
+                        animJob = launch(start = CoroutineStart.UNDISPATCHED) settle@{
+                            settleProgress.snapTo(0f)
+                            if (isAborted()) return@settle
+                            startedSettleId.intValue = spec.id
+                            settleProgress.animateTo(1f, tween(spec.durationMs, easing = FastOutSlowInEasing))
+                        }
+                    }
                     if (scrollTarget != null) {
-                        grid.scrollToItem(scrollTarget.first, scrollTarget.second)
-                        // 第 1 帧等待 Recomposition 切换到新列数；若旧列 remeasure 静默规范化改写了首行，在新列下立刻重设
-                        withFrameNanos { }
-                        if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
-                        if (
+                        val scrollTol = 2
+                        fun needsScroll(): Boolean =
                             grid.firstVisibleItemIndex != scrollTarget.first ||
-                            abs(grid.firstVisibleItemScrollOffset - scrollTarget.second) > 2
-                        ) {
+                                abs(grid.firstVisibleItemScrollOffset - scrollTarget.second) > scrollTol
+
+                        if (deferInitialScroll) {
+                            val onColumnReady: () -> Unit = {
+                                if (!isAborted() && settleSeq.intValue == spec.id && needsScroll()) {
+                                    launch(start = CoroutineStart.UNDISPATCHED) {
+                                        grid.scrollToItem(scrollTarget.first, scrollTarget.second)
+                                    }
+                                }
+                            }
+                            pendingColumnScroll[0] = onColumnReady
+                            withFrameNanos { }
+                            if (isAborted()) return@launch
+                            if (pendingColumnScroll[0] === onColumnReady) {
+                                withFrameNanos { }
+                                if (isAborted()) return@launch
+                                if (pendingColumnScroll[0] === onColumnReady) pendingColumnScroll[0] = null
+                            }
+                        } else {
+                            if (needsScroll()) {
+                                grid.scrollToItem(scrollTarget.first, scrollTarget.second)
+                            }
+                            withFrameNanos { }
+                            if (isAborted()) return@launch
+                        }
+                        if (needsScroll()) {
                             grid.scrollToItem(scrollTarget.first, scrollTarget.second)
                         }
                         // 再等 1 帧确保新列 LazyGrid 已完成 Traversal 测量，避免读到上一帧旧布局
                         withFrameNanos { }
-                        if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
-                        if (
-                            skipResidualCorrection &&
-                            (
-                                grid.firstVisibleItemIndex != scrollTarget.first ||
-                                    abs(grid.firstVisibleItemScrollOffset - scrollTarget.second) > 2
-                                )
-                        ) {
+                        if (isAborted()) return@launch
+                        if (skipResidualCorrection && needsScroll()) {
                             grid.scrollToItem(scrollTarget.first, scrollTarget.second)
-                            withFrameNanos { }
-                            if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
+                            if (updateSticky) {
+                                withFrameNanos { }
+                                if (isAborted()) return@launch
+                            }
                         }
                         resolveHeadingHeightPx()
                         var adjusted = false
@@ -613,11 +717,11 @@ private fun DayGrid(
                                 }
                             }
                         }
-                        if (adjusted) {
+                        if (adjusted && updateSticky) {
                             withFrameNanos { }
-                            if (album.pinching || (!reduced && activeSettle?.id != spec.id)) return@launch
+                            if (isAborted()) return@launch
                         }
-                        if (updateSticky && !album.pinching && (reduced || activeSettle?.id == spec.id)) {
+                        if (updateSticky && !isAborted()) {
                             val cur = stickyAnchor
                             if (cur != null && cur.id == anchorId) {
                                 stickyAnchor = cur.copy(
@@ -628,33 +732,12 @@ private fun DayGrid(
                             }
                         }
                     }
-                    if (reduced || album.pinching || activeSettle?.id != spec.id) return@launch
-                    // 新网格测量校正完毕后，同帧同步起跑旧帧淡出与新网格沉降，消除“残影先走、底层冻结”的两段感
-                    if (ghost != null && ghostSnapshot?.id == ghost.id) {
-                        ghostJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
-                            try {
-                                ghostProgress.snapTo(0f)
-                                startedGhostId.intValue = ghost.id
-                                ghostProgress.animateTo(1f, tween(ghost.durationMs, easing = FastOutSlowInEasing))
-                            } finally {
-                                if (ghostSnapshot?.id == ghost.id) {
-                                    ghostSnapshot = null
-                                    startedGhostId.intValue = -1
-                                }
-                            }
-                        }
-                    }
-                    settleProgress.snapTo(0f)
-                    startedSettleId.intValue = spec.id
-                    settleProgress.animateTo(1f, tween(spec.durationMs, easing = FastOutSlowInEasing))
+                    animJob?.join()
                 } finally {
+                    animJob?.cancel()
                     if (activeSettle?.id == spec.id) {
                         activeSettle = null
                         startedSettleId.intValue = -1
-                    }
-                    if (ghost != null && ghostSnapshot?.id == ghost.id && startedGhostId.intValue != ghost.id) {
-                        ghostSnapshot = null
-                        startedGhostId.intValue = -1
                     }
                     if (anchorGen != null && album.zoomAnchor?.generation == anchorGen) {
                         album.zoomAnchor = null
@@ -663,7 +746,7 @@ private fun DayGrid(
             }
         }
 
-        // 处理来自设置弹窗（切布局 / 切紧凑预设）的锚点过渡；双指松手已同帧处理过则跳过
+        // 处理来自设置页（切布局 / 切紧凑预设）的锚点过渡；双指松手已同帧处理过则跳过
         LaunchedEffect(album.zoomAnchor) {
             val anchor = album.zoomAnchor ?: return@LaunchedEffect
             if (handledAnchorGen.intValue == anchor.generation) return@LaunchedEffect
@@ -671,7 +754,6 @@ private fun DayGrid(
             stickyAnchor = null
             rotationTracker.anchor = null
             rotationTracker.pendingRestore = null
-            clearGhost()
 
             val factor = latestLandscapeFactor
             val fromD = toDisplayDensity(if (anchor.fromDensity > 0f) anchor.fromDensity else album.density, factor)
@@ -680,12 +762,11 @@ private fun DayGrid(
             val layoutChanged = anchor.fromLayout != null && anchor.fromLayout != album.layout
             val crossedCols = latestBaseCols != toDisplayCols(if (anchor.fromDensity > 0f) anchor.fromDensity else album.density, factor)
             val startS = when {
-                layoutChanged -> 0.96f
+                layoutChanged -> 0.97f
                 crossedCols -> settleStartScale(fromD, toD)
                 else -> if (zoomingIn) 0.975f else 1.025f
             }
-            val startA = if (layoutChanged || crossedCols) 0.86f else 1f
-            val durationMs = if (crossedCols) settleDurationMs(fromD, toD) else 145
+            val durationMs = if (crossedCols) settleDurationMs(fromD, toD) else 140
             val targetMetrics = computeGridMetrics(latestMaxWidth, toD, latestBaseCols)
             val scrollTarget = if (anchor.pinTop) {
                 0 to 0
@@ -698,6 +779,7 @@ private fun DayGrid(
                     groupedMosaicSections = latestGroupedMosaic,
                     baseCols = latestBaseCols,
                     targetId = anchor.id,
+                    visibleIndex = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.key == anchor.id }?.index,
                     anchorY = anchor.targetY,
                     relativeY = anchor.relativeY,
                     tileHeight = targetMetrics.tileHeight,
@@ -710,7 +792,6 @@ private fun DayGrid(
                 spec = SettleSpec(
                     id = ++settleSeq.intValue,
                     startScale = startS,
-                    startAlpha = startA,
                     origin = if (anchor.pinTop) TransformOrigin(0.5f, 0f) else TransformOrigin.Center,
                     durationMs = durationMs
                 ),
@@ -756,11 +837,13 @@ private fun DayGrid(
                         awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
                         var multi = false
                         var baseDensity = album.density
+                        var targetDensity = album.density
                         var liveDensity = album.density
                         var pairIdA: PointerId? = null
                         var pairIdB: PointerId? = null
                         var pairBaseDensity = album.density
                         var pairStartSpan = 0f
+                        var lastPinchUptimeMs = 0L
                         var lastNotchedCols = latestBaseCols
                         var anchorId: Long? = null
                         var anchorRelY = 0.5f
@@ -768,20 +851,26 @@ private fun DayGrid(
                         var initialOriginX = 0.5f
                         var initialOriginY = 0.5f
                         var reusedSticky = false
+                        var entryScale = 1f
 
                         fun updateVisualForLiveDensity() {
                             val factor = latestLandscapeFactor
                             val baseDisplay = toDisplayDensity(baseDensity, factor)
                             val liveDisplay = toDisplayDensity(liveDensity, factor)
-                            val visualScale = pinchVisualScale(baseDisplay, liveDisplay)
+                            val rawScale = pinchVisualScale(baseDisplay, liveDisplay)
+                            val blendT = (abs(liveDensity - baseDensity) / 0.55f).coerceIn(0f, 1f)
+                            val visualScale = (rawScale * (entryScale + (1f - entryScale) * blendT)).coerceIn(0.89f, 1.38f)
                             liveScale.floatValue = visualScale
-                            val ox = if (visualScale < 1f) {
-                                val shrinkT = ((1f - visualScale) / 0.22f).coerceIn(0f, 1f)
-                                initialOriginX + (0.5f - initialOriginX) * shrinkT
-                            } else {
-                                initialOriginX
-                            }
-                            liveOrigin.value = TransformOrigin(ox, initialOriginY)
+                            val anchorOriginY = if (size.height > 0) (anchorY / size.height.toFloat()).coerceIn(0.10f, 0.90f) else initialOriginY
+                            val nextOrigin = if (visualScale < 1f) {
+                                val sx = ((1f - visualScale) / 0.08f).coerceIn(0f, 1f)
+                                val sy = ((1f - visualScale) / 0.10f).coerceIn(0f, 1f)
+                                TransformOrigin(
+                                    initialOriginX + (0.5f - initialOriginX) * sx,
+                                    anchorOriginY + (anchorOriginY.coerceIn(0.20f, 0.80f) - anchorOriginY) * sy
+                                )
+                            } else TransformOrigin(initialOriginX, anchorOriginY)
+                            if (liveOrigin.value != nextOrigin) liveOrigin.value = nextOrigin
 
                             val notched = toDisplayCols(liveDensity, factor)
                             if (
@@ -790,66 +879,99 @@ private fun DayGrid(
                                 abs(liveDisplay - (notched + 0.5f)) > 0.06f
                             ) {
                                 lastNotchedCols = notched
-                                latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                if (latestVibrate) {
+                                    latestHaptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                                }
                             }
                         }
 
+                        var gestureCompleted = false
                         try {
                             do {
                                 val event = awaitPointerEvent(PointerEventPass.Initial)
-                                val pressed = event.changes.filter { it.pressed }
+                                val changes = event.changes
+                                var pressedCount = 0
+                                var firstPressedIdx = -1
+                                var secondPressedIdx = -1
+                                for (i in 0 until changes.size) {
+                                    if (changes[i].pressed) {
+                                        if (pressedCount == 0) {
+                                            firstPressedIdx = i
+                                        } else if (pressedCount == 1) {
+                                            secondPressedIdx = i
+                                        }
+                                        pressedCount++
+                                    }
+                                }
 
-                                if (!multi && pressed.size >= 2) {
+                                if (!multi && pressedCount >= 2) {
+                                    var sumX = 0.0
+                                    var sumY = 0.0
+                                    for (i in 0 until changes.size) {
+                                        val c = changes[i]
+                                        if (c.pressed) {
+                                            sumX += c.position.x.toDouble()
+                                            sumY += c.position.y.toDouble()
+                                        }
+                                    }
                                     val centroid = Offset(
-                                        pressed.sumOf { it.position.x.toDouble() }.toFloat() / pressed.size,
-                                        pressed.sumOf { it.position.y.toDouble() }.toFloat() / pressed.size
+                                        (sumX / pressedCount).toFloat(),
+                                        (sumY / pressedCount).toFloat()
                                     )
                                     multi = true
                                     album.pinching = true
                                     rotationTracker.anchor = null
                                     rotationTracker.pendingRestore = null
+                                    val interruptedSpec = activeSettle
+                                    val interruptedScale = if (interruptedSpec != null) {
+                                        val t = if (startedSettleId.intValue == interruptedSpec.id) settleProgress.value else 0f
+                                        (interruptedSpec.startScale + (1f - interruptedSpec.startScale) * t).coerceIn(0.89f, 1.22f)
+                                    } else 1f
                                     settleJob?.cancel()
-                                    clearGhost()
                                     activeSettle = null
                                     startedSettleId.intValue = -1
                                     album.zoomAnchor = null
                                     baseDensity = album.density
-                                    liveDensity = album.density
+                                    targetDensity = baseDensity
+                                    liveDensity = baseDensity
                                     pairBaseDensity = baseDensity
                                     pairIdA = null
                                     pairIdB = null
                                     pairStartSpan = 0f
+                                    lastPinchUptimeMs = 0L
                                     lastNotchedCols = latestBaseCols
-                                    liveScale.floatValue = 1f
+                                    entryScale = interruptedScale
+                                    liveScale.floatValue = interruptedScale
+                                    if (interruptedSpec != null) liveOrigin.value = interruptedSpec.origin
                                     resolveHeadingHeightPx()
 
                                     val curSticky = latestStickyAnchor
                                     val shotCount = latestShots.size
                                     val headId = latestShots.firstOrNull()?.id
+                                    val itemsInfo = grid.layoutInfo.visibleItemsInfo
+                                    val visibleSticky = curSticky?.let { s -> itemsInfo.firstOrNull { it.key == s.id } }
                                     val canReuse = curSticky != null &&
-                                        curSticky.shotCount == shotCount &&
-                                        curSticky.firstShotId == headId &&
-                                        curSticky.layout == album.layout &&
-                                        curSticky.grouped == latestGrouped &&
+                                        curSticky.shotCount == shotCount && curSticky.firstShotId == headId &&
+                                        curSticky.layout == album.layout && curSticky.grouped == latestGrouped &&
                                         (centroid - curSticky.centroid).getDistance() <= reanchorRadiusPx &&
-                                        (
-                                            !curSticky.settled ||
-                                                (
-                                                    grid.firstVisibleItemIndex == curSticky.scrollIndex &&
-                                                        abs(grid.firstVisibleItemScrollOffset - curSticky.scrollOffset) <= 24
-                                                    )
-                                            )
+                                        (!curSticky.settled || (visibleSticky != null &&
+                                            grid.firstVisibleItemIndex == curSticky.scrollIndex &&
+                                            abs(grid.firstVisibleItemScrollOffset - curSticky.scrollOffset) <= 24))
 
                                     if (canReuse && curSticky != null) {
                                         reusedSticky = true
                                         anchorId = curSticky.id
-                                        anchorY = curSticky.anchorY
                                         anchorRelY = curSticky.relativeY
+                                        anchorY = curSticky.anchorY
                                         stickyAnchor = curSticky.copy(settled = false)
                                     } else {
                                         reusedSticky = false
                                         val curPadPx = latestStartPadPx
-                                        val itemsInfo = grid.layoutInfo.visibleItemsInfo
+                                        val hitPoint = if (interruptedSpec != null && abs(interruptedScale - 1f) > 0.005f) {
+                                            val oxPx = interruptedSpec.origin.pivotFractionX * size.width
+                                            val oyPx = interruptedSpec.origin.pivotFractionY * size.height
+                                            Offset(oxPx + (centroid.x - oxPx) / interruptedScale, oyPx + (centroid.y - oyPx) / interruptedScale)
+                                        } else centroid
                                         // 优先按点到图块矩形边界的最短距离命中，落在行缝/列缝时仍稳选紧邻图块
                                         val hit = itemsInfo
                                             .filter { it.key is Long }
@@ -858,19 +980,19 @@ private fun DayGrid(
                                                 val right = left + item.size.width
                                                 val top = item.offset.y.toFloat()
                                                 val bottom = top + item.size.height
-                                                val dx = centroid.x.coerceIn(left, right) - centroid.x
-                                                val dy = centroid.y.coerceIn(top, bottom) - centroid.y
+                                                val dx = hitPoint.x.coerceIn(left, right) - hitPoint.x
+                                                val dy = hitPoint.y.coerceIn(top, bottom) - hitPoint.y
                                                 dx * dx + dy * dy
                                             }
                                         anchorId = hit?.key as? Long
                                         if (hit != null && hit.size.height > 0) {
                                             val top = hit.offset.y.toFloat()
                                             val bottom = top + hit.size.height
-                                            val clampedY = centroid.y.coerceIn(top, bottom)
+                                            val clampedY = hitPoint.y.coerceIn(top, bottom)
                                             anchorY = clampedY
                                             anchorRelY = ((clampedY - top) / hit.size.height).coerceIn(0f, 1f)
                                         } else {
-                                            anchorY = centroid.y
+                                            anchorY = hitPoint.y
                                             anchorRelY = 0.5f
                                         }
                                         val originFirstKey = itemsInfo.firstOrNull { it.key is Long }?.key as? Long
@@ -906,29 +1028,56 @@ private fun DayGrid(
                                     val idA = pairIdA
                                     val idB = pairIdB
                                     if (idA != null && idB != null) {
-                                        val changeA = event.changes.firstOrNull { it.id == idA }
-                                        val changeB = event.changes.firstOrNull { it.id == idB }
+                                        var idxA = -1
+                                        var idxB = -1
+                                        for (i in 0 until changes.size) {
+                                            val id = changes[i].id
+                                            if (id == idA) {
+                                                idxA = i
+                                            } else if (id == idB) {
+                                                idxB = i
+                                            }
+                                        }
+                                        val changeA = if (idxA >= 0) changes[idxA] else null
+                                        val changeB = if (idxB >= 0) changes[idxB] else null
                                         val validA = changeA != null && (changeA.pressed || changeA.previousPressed)
                                         val validB = changeB != null && (changeB.pressed || changeB.previousPressed)
                                         if (validA && validB && changeA != null && changeB != null) {
+                                            val eventTimeMs = maxOf(changeA.uptimeMillis, changeB.uptimeMillis)
+                                            val dtMs = if (lastPinchUptimeMs > 0L) {
+                                                (eventTimeMs - lastPinchUptimeMs).coerceIn(4L, 64L).toFloat()
+                                            } else {
+                                                16f
+                                            }
+                                            lastPinchUptimeMs = eventTimeMs
                                             val currentSpan = (changeA.position - changeB.position).getDistance()
                                             if (pairStartSpan >= minSpanPx && currentSpan >= minSpanPx * 0.45f) {
                                                 val spanDelta = abs(currentSpan - pairStartSpan)
-                                                if (spanDelta >= 1.5f || abs(liveDensity - pairBaseDensity) > 0.0005f) {
+                                                if (spanDelta >= 1.5f || abs(targetDensity - pairBaseDensity) > 0.0005f) {
                                                     val totalZoom = (currentSpan / pairStartSpan).coerceIn(0.20f, 5.0f)
-                                                    liveDensity = (pairBaseDensity / totalZoom).coerceIn(2f, 8f)
-                                                    updateVisualForLiveDensity()
+                                                    val nextDensity = (pairBaseDensity / totalZoom).coerceIn(2f, 8f)
+                                                    targetDensity = nextDensity
+                                                    val delta = abs(nextDensity - liveDensity)
+                                                    if (delta > 0.0025f) {
+                                                        val speedT = (delta / 0.22f).coerceIn(0f, 1f)
+                                                        val tauMs = 28f - speedT * 18f
+                                                        val alpha = (1f - exp(-dtMs / tauMs)).coerceIn(0.22f, 0.96f)
+                                                        liveDensity += (nextDensity - liveDensity) * alpha
+                                                        updateVisualForLiveDensity()
+                                                    }
                                                 }
                                             }
                                         }
                                         // 任一原配对指抬起后，若有其他两指仍在屏则无缝重锚到新配对，否则释放等待
                                         if (changeA == null || !changeA.pressed || changeB == null || !changeB.pressed) {
-                                            if (pressed.size >= 2) {
-                                                val span = (pressed[0].position - pressed[1].position).getDistance()
+                                            if (pressedCount >= 2 && firstPressedIdx >= 0 && secondPressedIdx >= 0) {
+                                                val p0 = changes[firstPressedIdx]
+                                                val p1 = changes[secondPressedIdx]
+                                                val span = (p0.position - p1.position).getDistance()
                                                 if (span >= minSpanPx) {
-                                                    pairIdA = pressed[0].id
-                                                    pairIdB = pressed[1].id
-                                                    pairBaseDensity = liveDensity
+                                                    pairIdA = p0.id
+                                                    pairIdB = p1.id
+                                                    pairBaseDensity = targetDensity
                                                     pairStartSpan = span
                                                 } else {
                                                     pairIdA = null
@@ -941,25 +1090,30 @@ private fun DayGrid(
                                                 pairStartSpan = 0f
                                             }
                                         }
-                                    } else if (pressed.size >= 2) {
-                                        val span = (pressed[0].position - pressed[1].position).getDistance()
+                                    } else if (pressedCount >= 2 && firstPressedIdx >= 0 && secondPressedIdx >= 0) {
+                                        val p0 = changes[firstPressedIdx]
+                                        val p1 = changes[secondPressedIdx]
+                                        val span = (p0.position - p1.position).getDistance()
                                         if (span >= minSpanPx) {
-                                            pairIdA = pressed[0].id
-                                            pairIdB = pressed[1].id
-                                            pairBaseDensity = liveDensity
+                                            pairIdA = p0.id
+                                            pairIdB = p1.id
+                                            pairBaseDensity = targetDensity
                                             pairStartSpan = span
                                         }
                                     }
 
-                                    event.changes.forEach { it.consume() }
+                                    for (i in 0 until changes.size) {
+                                        changes[i].consume()
+                                    }
                                 }
-                            } while (event.changes.any { it.pressed })
+                            } while (pressedCount > 0)
+                            gestureCompleted = true
                         } finally {
                             if (multi) {
                                 val finalVisualScale = liveScale.floatValue
                                 val finalOrigin = liveOrigin.value
-                                val finalDensity = liveDensity.coerceIn(2f, 8f)
-                                val changed = abs(finalDensity - baseDensity) > 0.004f
+                                val finalDensity = targetDensity.coerceIn(2f, 8f)
+                                val changed = gestureCompleted && abs(finalDensity - baseDensity) > 0.004f
                                 liveScale.floatValue = 1f
                                 album.pinching = false
 
@@ -974,51 +1128,26 @@ private fun DayGrid(
                                     val newMetrics = computeGridMetrics(latestMaxWidth, newDisplayD, newCols)
 
                                     val startScale: Float
-                                    val startAlpha: Float
                                     val durationMs: Int
                                     val settleOrigin: TransformOrigin
-                                    var snapshot: PinchGhostSnapshot? = null
                                     if (crossedCols) {
-                                        val zoomingIn = newDisplayD < oldDisplayD
-                                        val ghostDuration = if (zoomingIn) 105 else 120
-                                        val ghostEndScale = if (zoomingIn) {
-                                            (finalVisualScale * 1.06f).coerceAtMost(1.52f)
-                                        } else {
-                                            (finalVisualScale * 0.93f).coerceAtLeast(0.72f)
-                                        }
-                                        snapshot = capturePinchGhostSnapshot(
-                                            id = ++settleSeq.intValue,
-                                            grid = grid,
-                                            sections = latestSections,
-                                            shots = latestShots,
-                                            grouped = latestGrouped,
-                                            session = latestSession,
-                                            cache = cache,
-                                            oldCols = oldCols,
-                                            startPadPx = latestStartPadPx,
-                                            density = latestDensityObj,
-                                            startScale = finalVisualScale,
-                                            endScale = ghostEndScale,
-                                            origin = finalOrigin,
-                                            durationMs = ghostDuration
-                                        )
-                                        // 有旧帧淡出覆盖时底层新网格保持 alpha=1 彻底防闪白，并用更柔和的落位尺度承接
-                                        startScale = if (snapshot != null) {
-                                            settleStartScaleWithGhost(oldDisplayD, newDisplayD)
-                                        } else {
-                                            settleStartScale(oldDisplayD, newDisplayD)
-                                        }
-                                        startAlpha = if (snapshot != null) 1f else 0.84f
+                                        val tileRatio = oldMetrics.tileHeight.value.coerceAtLeast(1f) /
+                                            newMetrics.tileHeight.value.coerceAtLeast(1f)
+                                        startScale = settleStartScale(oldDisplayD, newDisplayD, tileRatio, finalVisualScale)
                                         durationMs = settleDurationMs(oldDisplayD, newDisplayD)
+                                        val settleX = if (startScale < 1f) {
+                                            (finalOrigin.pivotFractionX * 0.30f + 0.35f).coerceIn(0.35f, 0.65f)
+                                        } else {
+                                            (finalOrigin.pivotFractionX * 0.45f + 0.275f).coerceIn(0.25f, 0.75f)
+                                        }
                                         settleOrigin = TransformOrigin(
-                                            (initialOriginX * 0.45f + 0.275f).coerceIn(0.22f, 0.78f),
-                                            initialOriginY
+                                            settleX,
+                                            finalOrigin.pivotFractionY
                                         )
                                     } else {
                                         startScale = (finalVisualScale * (oldMetrics.tileHeight.value / newMetrics.tileHeight.value.coerceAtLeast(1f)))
-                                            .coerceIn(0.94f, 1.06f)
-                                        startAlpha = 1f
-                                        durationMs = 115
+                                            .coerceIn(0.965f, 1.05f)
+                                        durationMs = 120
                                         settleOrigin = finalOrigin
                                     }
 
@@ -1053,6 +1182,7 @@ private fun DayGrid(
                                                 groupedMosaicSections = targetGroupedMosaic,
                                                 baseCols = newCols,
                                                 targetId = id,
+                                                visibleIndex = grid.layoutInfo.visibleItemsInfo.firstOrNull { it.key == id }?.index,
                                                 anchorY = anchorY,
                                                 relativeY = anchorRelY,
                                                 tileHeight = newMetrics.tileHeight,
@@ -1077,7 +1207,6 @@ private fun DayGrid(
                                         spec = SettleSpec(
                                             id = ++settleSeq.intValue,
                                             startScale = startScale,
-                                            startAlpha = startAlpha,
                                             origin = settleOrigin,
                                             durationMs = durationMs
                                         ),
@@ -1088,7 +1217,7 @@ private fun DayGrid(
                                         anchorGen = gen,
                                         updateSticky = true,
                                         skipResidualCorrection = returningToOrigin,
-                                        ghost = snapshot
+                                        deferInitialScroll = crossedCols
                                     )
                                 } else {
                                     if (!reusedSticky) {
@@ -1105,9 +1234,8 @@ private fun DayGrid(
                                             spec = SettleSpec(
                                                 id = ++settleSeq.intValue,
                                                 startScale = finalVisualScale,
-                                                startAlpha = 1f,
                                                 origin = finalOrigin,
-                                                durationMs = 110
+                                                durationMs = 120
                                             ),
                                             scrollTarget = null,
                                             anchorId = null,
@@ -1135,11 +1263,9 @@ private fun DayGrid(
                         if (spec != null) {
                             val t = if (startedSettleId.intValue == spec.id) settleProgress.value else 0f
                             val s = spec.startScale + (1f - spec.startScale) * t
-                            val a = spec.startAlpha + (1f - spec.startAlpha) * t
                             transformOrigin = spec.origin
                             scaleX = s
                             scaleY = s
-                            alpha = a
                         }
                     }
                 },
@@ -1262,13 +1388,11 @@ private fun DayGrid(
             }
         }
 
-        val currentGhost = ghostSnapshot
-        if (currentGhost != null && !album.pinching) {
-            PinchGhostOverlay(
-                snapshot = currentGhost,
-                progress = { if (startedGhostId.intValue == currentGhost.id) ghostProgress.value else 0f },
-                modifier = Modifier.fillMaxSize()
-            )
+        SideEffect {
+            pendingColumnScroll[0]?.let {
+                pendingColumnScroll[0] = null
+                it()
+            }
         }
 
         if (rail) {
@@ -1298,38 +1422,32 @@ private fun pinchVisualScale(baseDensity: Float, liveDensity: Float): Float {
     val rawRatio = baseDensity / liveDensity.coerceAtLeast(1f)
     return if (rawRatio >= 1f) {
         val excess = rawRatio - 1f
-        1f + (excess / (1f + excess * 0.62f)).coerceAtMost(0.46f)
+        1f + (excess * 0.96f / (1f + excess * 0.68f)).coerceAtMost(0.38f)
     } else {
         val shrink = 1f - rawRatio
-        1f - (shrink / (1f + shrink * 1.45f)).coerceAtMost(0.24f)
+        1f - ((shrink * 0.34f) / (1f + shrink * 1.50f)).coerceAtMost(0.10f)
     }
 }
 
-private fun settleStartScale(fromDensity: Float, toDensity: Float): Float {
-    val ratio = toDensity / fromDensity.coerceAtLeast(1f)
-    return if (ratio >= 1f) {
-        val span = (ratio - 1f).coerceIn(0f, 1.5f)
-        1f + (0.06f + span * 0.12f).coerceAtMost(0.22f)
+private fun settleStartScale(
+    fromDensity: Float,
+    toDensity: Float,
+    tileRatio: Float = toDensity / fromDensity.coerceAtLeast(1f),
+    finalVisualScale: Float = 1f
+): Float {
+    val matched = (tileRatio * finalVisualScale).coerceIn(0.55f, 1.85f)
+    return if (matched >= 1f) {
+        val excess = matched - 1f
+        1f + (excess * 0.52f / (1f + excess * 1.25f)).coerceAtMost(0.15f)
     } else {
-        val span = ((1f / ratio.coerceAtLeast(0.2f)) - 1f).coerceIn(0f, 1.5f)
-        1f - (0.05f + span * 0.08f).coerceAtMost(0.14f)
-    }
-}
-
-private fun settleStartScaleWithGhost(fromDensity: Float, toDensity: Float): Float {
-    val ratio = toDensity / fromDensity.coerceAtLeast(1f)
-    return if (ratio >= 1f) {
-        val span = (ratio - 1f).coerceIn(0f, 1.5f)
-        1f + (0.05f + span * 0.07f).coerceAtMost(0.14f)
-    } else {
-        val span = ((1f / ratio.coerceAtLeast(0.2f)) - 1f).coerceIn(0f, 1.5f)
-        1f - (0.04f + span * 0.06f).coerceAtMost(0.10f)
+        val deficit = 1f - matched
+        1f - (deficit * 0.55f / (1f + deficit * 1.60f)).coerceAtMost(0.055f)
     }
 }
 
 private fun settleDurationMs(fromDensity: Float, toDensity: Float): Int {
     val jump = abs(toDensity - fromDensity)
-    return (150 + (jump * 20f).roundToInt()).coerceIn(150, 215)
+    return (135 + (jump * 16f).roundToInt()).coerceIn(135, 195)
 }
 
 private data class ContinuousGridMetrics(
@@ -1356,7 +1474,7 @@ private fun computeGridMetrics(maxWidth: Dp, density: Float, baseCols: Int): Con
     } else if (delta > 0f) {
         val wantReduce = ((maxWidth - refPad * 2 - refGap * (baseCols - 1)) - continuousTile * baseCols)
             .coerceAtLeast(0.dp)
-        val extraPad = (wantReduce * 0.42f).coerceAtMost(14.dp)
+        val extraPad = (wantReduce * 0.24f).coerceAtMost(6.dp)
         val extraGap = ((wantReduce * 0.16f) / (baseCols - 1).coerceAtLeast(1)).coerceAtMost(1.5.dp)
         effectivePad = refPad + extraPad
         effectiveGap = refGap + extraGap
@@ -1385,6 +1503,7 @@ private fun computeScrollTargetForAnchor(
     groupedMosaicSections: List<List<MosaicCell>>,
     baseCols: Int,
     targetId: Long,
+    visibleIndex: Int?,
     anchorY: Float,
     relativeY: Float,
     tileHeight: Dp,
@@ -1398,25 +1517,19 @@ private fun computeScrollTargetForAnchor(
     val gapPx = with(density) { gap.roundToPx() }.coerceAtLeast(0)
     val headingPx = dayHeadingPx.coerceAtLeast(1)
 
-    if (!grouped && !isMosaic) {
-        var targetIndex = -1
-        var cursor = 0
-        for (part in sections) {
-            val local = part.shots.indexOfFirst { it.id == targetId }
-            if (local >= 0) {
-                targetIndex = cursor + local
-                break
-            }
-            cursor += part.shots.size
-        }
-        if (targetIndex < 0) return null
-        val rowStep = (tilePx + gapPx).coerceAtLeast(1)
-        val row = targetIndex / safeCols
-        val targetYInList = row * rowStep + tilePx * rel
-        val desiredTop = (targetYInList - anchorY).coerceAtLeast(0f)
-        val topRow = (desiredTop / rowStep).toInt().coerceAtLeast(0)
-        val topOffset = (desiredTop - topRow * rowStep).roundToInt().coerceAtLeast(0)
-        return (topRow * safeCols) to topOffset
+    if (!isMosaic) {
+        return studio.rollport.regularGridAnchor(
+            sections,
+            grouped,
+            safeCols,
+            targetId,
+            visibleIndex,
+            anchorY,
+            rel,
+            tilePx,
+            gapPx,
+            headingPx
+        )
     }
 
     val rows = ArrayList<GridRowSpan>(64)
@@ -1435,7 +1548,7 @@ private fun computeScrollTargetForAnchor(
         return chosen.firstItemIndex to (desiredTop - chosen.topY).roundToInt().coerceAtLeast(0)
     }
 
-    if (isMosaic && !grouped) {
+    if (!grouped) {
         val spanCols = mosaicSpanCols(safeCols)
         var i = 0
         while (i < flatMosaicCells.size) {
@@ -1462,49 +1575,28 @@ private fun computeScrollTargetForAnchor(
     val spanCols = mosaicSpanCols(safeCols)
     sections.forEachIndexed { sIdx, part ->
         val headerIdx = part.index
-        if (grouped) {
-            rows.add(GridRowSpan(headerIdx, y, headingPx))
-            y += headingPx + gapPx
-        }
-        val firstShotIdx = headerIdx + if (grouped) 1 else 0
-        if (isMosaic) {
-            val cells = groupedMosaicSections.getOrElse(sIdx) { emptyList() }
-            var i = 0
+        rows.add(GridRowSpan(headerIdx, y, headingPx))
+        y += headingPx + gapPx
+        val firstShotIdx = headerIdx + 1
+        val cells = groupedMosaicSections.getOrElse(sIdx) { emptyList() }
+        var i = 0
+        while (i < cells.size) {
+            val rowFirst = firstShotIdx + i
+            var usedSpan = 0
+            val rowH = with(density) { (tileHeight * cells[i].heightFactor).coerceAtLeast(36.dp).roundToPx() }
+                .coerceAtLeast(1)
+            var hit = false
             while (i < cells.size) {
-                val rowFirst = firstShotIdx + i
-                var usedSpan = 0
-                val rowH = with(density) { (tileHeight * cells[i].heightFactor).coerceAtLeast(36.dp).roundToPx() }
-                    .coerceAtLeast(1)
-                var hit = false
-                while (i < cells.size) {
-                    val cell = cells[i]
-                    if (usedSpan > 0 && usedSpan + cell.span > spanCols) break
-                    if (cell.shot.id == targetId) hit = true
-                    usedSpan += cell.span
-                    i++
-                    if (usedSpan >= spanCols) break
-                }
-                rows.add(GridRowSpan(rowFirst, y, rowH))
-                if (hit) return resolveFromTarget(y, rowH)
-                y += rowH + gapPx
+                val cell = cells[i]
+                if (usedSpan > 0 && usedSpan + cell.span > spanCols) break
+                if (cell.shot.id == targetId) hit = true
+                usedSpan += cell.span
+                i++
+                if (usedSpan >= spanCols) break
             }
-        } else {
-            val shots = part.shots
-            var i = 0
-            while (i < shots.size) {
-                val end = (i + safeCols).coerceAtMost(shots.size)
-                var hit = false
-                for (k in i until end) {
-                    if (shots[k].id == targetId) {
-                        hit = true
-                        break
-                    }
-                }
-                rows.add(GridRowSpan(firstShotIdx + i, y, tilePx))
-                if (hit) return resolveFromTarget(y, tilePx)
-                y += tilePx + gapPx
-                i = end
-            }
+            rows.add(GridRowSpan(rowFirst, y, rowH))
+            if (hit) return resolveFromTarget(y, rowH)
+            y += rowH + gapPx
         }
     }
     return null
@@ -1571,7 +1663,8 @@ private fun DayHeading(
                     RollIcons.ChevronRight(color = RollPalette.InkMuted, size = 12.dp)
                 }
             }
-            Text("${section.shots.size} 张", color = RollPalette.InkSecondary, fontSize = 12.sp)
+            val count = LocalBurstView.current?.countIn(section.shots) ?: section.shots.size
+            Text("$count 张", color = RollPalette.InkSecondary, fontSize = 12.sp)
         }
         SelectGroup(if (date == null) "本组" else "当天", all, toggle)
     }

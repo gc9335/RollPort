@@ -7,6 +7,7 @@ import android.os.Looper
 import android.provider.Settings
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
 import androidx.compose.animation.core.tween
@@ -73,14 +74,15 @@ internal val panelExit: ExitTransition =
 internal val checkEnter = scaleIn(spring(dampingRatio = 0.63f, stiffness = 520f), initialScale = 0.48f) +
     fadeIn(tween(120))
 internal val checkExit = scaleOut(tween(120), targetScale = 0.65f) + fadeOut(tween(100))
+internal val SmoothEasing = CubicBezierEasing(0.2f, 0f, 0f, 1f)
 
 @Composable
 internal fun Modifier.pressFeedback(source: MutableInteractionSource): Modifier {
     if (LocalReduceMotion.current) return this
     val down by source.collectIsPressedAsState()
     val scale = animateFloatAsState(
-        if (down) 0.947f else 1f,
-        animationSpec = if (down) tween(75) else spring(0.62f, 550f),
+        if (down) 0.965f else 1f,
+        animationSpec = if (down) tween(65, easing = SmoothEasing) else spring(dampingRatio = 1f, stiffness = 750f),
         label = "press"
     )
     return graphicsLayer { scaleX = scale.value; scaleY = scale.value }

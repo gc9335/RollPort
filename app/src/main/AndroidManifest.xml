@@ -20,6 +20,10 @@
     <application android:name=".RollApplication" android:theme="@style/RollTheme" android:label="归片" android:icon="@drawable/roll_icon"
         android:allowBackup="false" android:fullBackupContent="false" android:supportsRtl="true"
         android:dataExtractionRules="@xml/data_extraction_rules" tools:targetApi="31">
+        <provider android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.share" android:exported="false" android:grantUriPermissions="true">
+            <meta-data android:name="android.support.FILE_PROVIDER_PATHS" android:resource="@xml/share_paths" />
+        </provider>
         <service android:name=".CameraLinkService" android:exported="false"
             android:foregroundServiceType="connectedDevice" />
         <activity android:name=".MainActivity" android:exported="true" android:windowSoftInputMode="adjustResize"

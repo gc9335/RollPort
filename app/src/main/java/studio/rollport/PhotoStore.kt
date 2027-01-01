@@ -14,7 +14,9 @@ import android.provider.OpenableColumns
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import java.io.FileOutputStream
+import java.io.InputStream
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicLong
 import java.security.MessageDigest
 import java.time.LocalDateTime
 import java.time.ZoneId
@@ -23,7 +25,41 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
     private val app = context.applicationContext
     private val resolver = context.contentResolver
     private val records = context.getSharedPreferences("saved", Context.MODE_PRIVATE)
+    private val publications = AtomicLong()
+    val revision: Long get() = publications.get()
     private val gallery = Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY)
+
+    companion object {
+        private const val ALBUM = "Pictures/RollPort/"
+        private var startupChecked = false
+    }
+
+    /** A killed process cannot run publish's finally block. Only the previous process's
+     * unpublished rows in our own default album are disposable. Never touch user folders.
+     * All inserts, including local watermark export, cross this barrier before starting. */
+    fun discardAbandonedWrites() = synchronized(PhotoStore::class.java) {
+        if (startupChecked) return@synchronized
+        startupChecked = true
+        val where = "${Media.IS_PENDING} = 1 AND ${Media.OWNER_PACKAGE_NAME} = ? AND ${Media.RELATIVE_PATH} = ?"
+        val args = arrayOf(app.packageName, ALBUM)
+        val columns = arrayOf(Media._ID, Media.IS_PENDING, Media.OWNER_PACKAGE_NAME, Media.RELATIVE_PATH)
+        try {
+            // On Android 10+ the normal gallery view hides unfinished rows even with
+            // an explicit IS_PENDING predicate. Include them for this cleanup only.
+            @Suppress("DEPRECATION")
+            val pending = MediaStore.setIncludePending(gallery)
+            val stale = mutableListOf<Long>()
+            resolver.query(pending, columns, where, args, null)?.use { cursor ->
+                while (cursor.moveToNext()) {
+                    if (cursor.getInt(1) == 1 && cursor.getString(2) == app.packageName &&
+                        cursor.getString(3) == ALBUM) stale += cursor.getLong(0)
+                }
+            }
+            for (id in stale) resolver.delete(ContentUris.withAppendedId(pending, id), where, args)
+        } catch (_: RuntimeException) {
+            // Providers that cannot prove ownership can expire their pending rows normally.
+        }
+    }
 
     private fun key(identity: String, photo: Photo): String {
         val fields = listOf(identity, photo.name, photo.taken, photo.size, photo.width, photo.height)
@@ -36,10 +72,12 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
 
     /** Check only this app's recorded MediaStore IDs. A document tree can refer to
      * any provider, so that path retains its per-document freshness check. */
-    suspend fun savedInAlbum(identity: String, shots: List<Shot>): Set<Long> {
+    suspend fun savedInAlbum(identity: String, shots: List<Shot>): Set<Long> =
+        savedFiles(identity, shots.asSequence().flatMap { it.files(DownloadFormat.BOTH) })
+
+    suspend fun savedFiles(identity: String, photos: Sequence<Photo>): Set<Long> {
         val entries = records.all
         if (entries.isEmpty()) return emptySet()
-        val photos = shots.asSequence().flatMap { it.files(DownloadFormat.BOTH) }
         val context = currentCoroutineContext()
         if (folder.tree != null) return photos.mapNotNull { photo ->
             context.ensureActive()
@@ -92,14 +130,28 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
         }.getOrDefault(false)
     }
 
+    // Only our published MediaStore originals. Custom document providers may be remote.
+    fun openSavedJpeg(identity: String, photo: Photo): InputStream? {
+        if (folder.tree != null || photo.raw || !saved(identity, photo)) return null
+        val id = records.getLong(key(identity, photo), -1L)
+        if (id < 0L) return null
+        return resolver.openInputStream(ContentUris.withAppendedId(gallery, id))
+    }
+
     suspend fun save(
         identity: String, photo: Photo, publication: Photo, beforePublish: suspend () -> Unit = {},
         write: (FileOutputStream) -> Unit
     ) {
-        val uri = publish(publication.name, captureTime(publication.taken), photo.size, write, beforePublish)
         val key = key(identity, photo)
-        if (folder.tree != null) records.edit().putString(key, uri.toString()).apply()
-        else records.edit().putLong(key, ContentUris.parseId(uri)).apply()
+        publish(publication.name, captureTime(publication.taken), photo.size, write, beforePublish) { uri ->
+            // Record only closed, size-checked files, just before making them visible.
+            // A still-pending MediaStore row can never pass saved() after a crash.
+            val edit = records.edit()
+            if (folder.tree != null) edit.putString(key, uri.toString())
+            else edit.putLong(key, ContentUris.parseId(uri))
+            requireTransfer(edit.commit(), "无法记录保存结果，请检查手机空间")
+        }
+        publications.incrementAndGet()
     }
 
     suspend fun saveCopy(
@@ -110,7 +162,7 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
 
     private suspend fun publish(
         name: String, taken: LocalDateTime?, expected: Long?, write: (FileOutputStream) -> Unit,
-        beforePublish: suspend () -> Unit = {}
+        beforePublish: suspend () -> Unit = {}, record: (Uri) -> Unit = {}
     ): Uri {
         val mime = when (name.substringAfterLast('.').lowercase()) {
             "nef" -> "image/x-nikon-nef"
@@ -127,10 +179,11 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
                 throw IOException("无法写入所选文件夹，请重新选择保存位置", e)
             } ?: throw IOException("请重新选择可写的保存位置")
         } else {
+            discardAbandonedWrites()
             val values = ContentValues().apply {
                 put(Media.DISPLAY_NAME, name)
                 put(Media.MIME_TYPE, mime)
-                put(Media.RELATIVE_PATH, Environment.DIRECTORY_PICTURES + "/RollPort")
+                put(Media.RELATIVE_PATH, ALBUM)
                 put(Media.IS_PENDING, 1)
                 if (taken != null) put(Media.DATE_TAKEN, taken.atZone(ZoneId.systemDefault()).toInstant().toEpochMilli())
             }
@@ -146,6 +199,8 @@ internal class PhotoStore(context: Context, val folder: DownloadFolder = Downloa
                 requireTransfer(length > 0 && (expected == null || length == expected), "照片长度校验失败")
             }
             beforePublish()
+            currentCoroutineContext().ensureActive()
+            record(uri)
             currentCoroutineContext().ensureActive()
             if (tree == null) {
                 val publish = ContentValues().apply { put(Media.IS_PENDING, 0) }

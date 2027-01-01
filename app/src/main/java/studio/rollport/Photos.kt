@@ -6,6 +6,7 @@ import android.util.LruCache
 import androidx.exifinterface.media.ExifInterface
 import java.io.File
 import java.io.FileOutputStream
+import java.io.OutputStream
 
 /** Private staging files owned by one camera session, accessed under its I/O lock. */
 internal class StagedJpegs {
@@ -43,6 +44,8 @@ internal class StagedJpegs {
 /** Only a visible JPEG may stage an original. Background prefetch never does. */
 internal class Photos(private val directory: File) {
     private val originals = StagedJpegs()
+    private val partial = VisibleJpeg(directory)
+    private val savedJpegs = SavedJpegs()
     private val angles = mutableMapOf<Photo, Int>()
     // Two decoded Z 30 previews can already exceed the viewer's bitmap budget on
     // lower-memory phones. Keep a few compressed renders for back-swipes in this session.
@@ -51,12 +54,32 @@ internal class Photos(private val directory: File) {
     }
 
     fun clear() {
+        savedJpegs.clear()
         angles.clear()
         staPreviews.evictAll()
+        partial.clear()
         originals.clear()
     }
 
-    fun isCached(photo: Photo) = originals[photo] != null
+    fun cachedBytes(camera: Camera, photo: Photo): Long = when {
+        originals[photo] != null -> photo.size
+        camera is PtpIp && camera.canReadRanges -> partial.length(photo)
+        else -> 0L
+    }
+
+    fun prefetchBlock(camera: PtpIp, photo: Photo): Boolean {
+        if (!camera.canReadRanges || originals[photo] != null) return false
+        return partial.advance(photo, { start, size -> camera.part(photo.id.toInt(), start, size) },
+            originals::retain)
+    }
+
+    private fun copySource(camera: Camera, photo: Photo, output: OutputStream, progress: (Long) -> Unit) {
+        if (camera is PtpIp && camera.canReadRanges && !photo.raw) {
+            val start = partial.appendTo(photo, output, progress)
+            camera.copyFrom(photo, output, start, progress)
+            if (start != 0L) partial.clear()
+        } else camera.copy(photo, output, progress)
+    }
 
     fun retainVisible(photo: Photo, file: File) = originals.retain(photo, file)
 
@@ -71,10 +94,15 @@ internal class Photos(private val directory: File) {
         }.takeIf { it in 1..8 }
     }
 
-    fun writeOriginal(camera: Camera, photo: Photo, output: FileOutputStream, progress: (Long) -> Unit) {
+    fun writeOriginal(
+        camera: Camera, photo: Photo, output: FileOutputStream, rememberJpeg: Boolean = false,
+        progress: (Long) -> Unit
+    ) {
         val cached = originals[photo]
         if (cached == null) {
-            camera.copy(photo, output, progress)
+            if (rememberJpeg && camera is PtpIp && !photo.raw) {
+                savedJpegs.remember(photo, output) { copySource(camera, photo, it, progress) }
+            } else copySource(camera, photo, output, progress)
             return
         }
         cached.inputStream().use { input ->
@@ -90,12 +118,25 @@ internal class Photos(private val directory: File) {
         }
     }
 
-    private fun original(camera: Camera, photo: Photo, progress: (Long) -> Unit = {}): File {
+    fun original(
+        camera: Camera, photo: Photo, store: PhotoStore,
+        progress: ((Long) -> Unit)? = null, checkActive: () -> Unit
+    ): File {
         originals[photo]?.let { return it }
         val tmp = File.createTempFile("view", ".jpg", directory)
         var retained = false
         try {
-            tmp.outputStream().use { camera.copy(photo, it, progress) }
+            val local = savedJpegs.restore(photo, tmp, { store.openSavedJpeg(camera.identity, photo) }, checkActive)
+            if (!local) {
+                checkActive()
+                tmp.outputStream().use { output ->
+                    copySource(camera, photo, output) { received ->
+                        checkActive()
+                        progress?.invoke(received)
+                    }
+                }
+            }
+            checkActive()
             retained = originals.retain(photo, tmp)
             requireTransfer(retained, "未能完整读取原图")
             return tmp
@@ -142,7 +183,7 @@ internal class Photos(private val directory: File) {
         return info to orientation
     }
 
-    fun preview(camera: Camera, shot: Shot, checkActive: () -> Unit): Preview {
+    fun preview(camera: Camera, shot: Shot, store: PhotoStore, checkActive: () -> Unit): Preview {
         val photo = shot.cover
         val handle = photo.id.toInt()
         if (photo.raw) {
@@ -179,7 +220,7 @@ internal class Photos(private val directory: File) {
         if (photo.raw || photo.size > 96L * 1024 * 1024) return result(null, null, true)
         val sta = (camera as? PtpIp)?.takeIf { it.usesNikonFiles }
         val raw = shot.companionRaw
-        if (sta != null && raw != null && !isCached(photo)) {
+        if (sta != null && raw != null && originals[photo] == null) {
             checkActive()
             val cached = staPreviews.get(shot)
             val embedded = cached ?: try { sta.pairedPreview(shot, checkActive) } catch (_: CameraResponse) { null }
@@ -202,14 +243,14 @@ internal class Photos(private val directory: File) {
         }
         checkActive()
         // Nikon partial reads have a clean cancellation boundary after each transaction.
-        val file = original(camera, photo) { if (sta != null) checkActive() }
+        val file = original(camera, photo, store) { if (sta != null) checkActive() }
         val tags = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
         val bitmap = scaled(1800) { BitmapFactory.decodeFile(file.absolutePath, it) }
         return result(bitmap, tags, false)
     }
 
     /** A framed copy uses the camera JPEG, or the largest embedded render in a RAW-only shot. */
-    fun forFrame(camera: Camera, shot: Shot, progress: (Long) -> Unit): FramePixels {
+    fun forFrame(camera: Camera, shot: Shot, store: PhotoStore, checkActive: () -> Unit): FramePixels {
         val photo = shot.cover
         if (photo.raw) {
             val prefix = header(camera, photo, 384 * 1024)
@@ -222,7 +263,7 @@ internal class Photos(private val directory: File) {
             }
             throw java.io.IOException("无法提取 NEF 内嵌图，请保存原片")
         }
-        val file = original(camera, photo, progress)
+        val file = original(camera, photo, store, checkActive = checkActive)
         val exif = runCatching { ExifInterface(file.absolutePath) }.getOrNull()
         val angle = exif?.getAttributeInt(ExifInterface.TAG_ORIENTATION, 0)?.takeIf { it in 1..8 }
             ?: companionAngle(camera, shot) ?: 1

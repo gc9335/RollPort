@@ -3,6 +3,7 @@ package studio.rollport.ui
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.AnimationVector1D
@@ -101,6 +102,7 @@ import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
 import androidx.compose.ui.layout.Layout
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -135,6 +137,7 @@ private val SheetGlowTint = Color(0xCCFFFFFF)
 private val SheetSoftHalo = Color(0x101A1815)
 private val StackShadowTint = Color(0x1E1A1A18)
 private val StackBorderTint = Color(0x94D4CFC2)
+private val HandleAccentTint = Color(0xFFC66842)
 
 private enum class MonthSlideAxis { HORIZONTAL, VERTICAL }
 
@@ -246,7 +249,7 @@ internal fun AlbumCalendar(
     val scope = rememberCoroutineScope()
 
     // 单一可拖拽、可反向、可随时中断的展开进度（0f=收起, 1f=半屏展开），仅在 Layout placement 与 draw 阶段读取
-    val sheetProgress = remember { Animatable(0f) }
+    val sheetProgress = remember { Animatable(0f).apply { updateBounds(0f, 1f) } }
     var sheetAnimJob by remember { mutableStateOf<Job?>(null) }
     val stripExpanded by remember { derivedStateOf { sheetProgress.value >= 0.5f } }
 
@@ -257,17 +260,35 @@ internal fun AlbumCalendar(
 
     fun animateSheetTo(targetExpanded: Boolean, initialVelocityNorm: Float = 0f) {
         val target = if (targetExpanded) 1f else 0f
+        val rawVel = if (initialVelocityNorm == 0f && sheetProgress.isRunning) {
+            sheetProgress.velocity * 0.45f
+        } else {
+            initialVelocityNorm
+        }
+        val dist = target - sheetProgress.value
+        val maxToward = (if (targetExpanded) 21.9f else 23.6f) * abs(dist)
+        val clampedVel = when {
+            dist > 0f -> rawVel.coerceIn(-4.8f, maxToward.coerceAtMost(6.0f))
+            dist < 0f -> rawVel.coerceIn((-maxToward).coerceAtLeast(-6.0f), 4.8f)
+            else -> 0f
+        }
         sheetAnimJob?.cancel()
-        sheetAnimJob = scope.launch {
-            if (latestReduceMotion) {
+        if (latestReduceMotion) {
+            sheetAnimJob = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 sheetProgress.snapTo(target)
-            } else {
-                sheetProgress.animateTo(
-                    targetValue = target,
-                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 460f),
-                    initialVelocity = initialVelocityNorm.coerceIn(-8f, 8f)
-                )
             }
+            return
+        }
+        sheetAnimJob = scope.launch {
+            sheetProgress.animateTo(
+                targetValue = target,
+                animationSpec = spring(
+                    dampingRatio = 1f,
+                    stiffness = if (targetExpanded) 480f else 560f,
+                    visibilityThreshold = 0.002f
+                ),
+                initialVelocity = clampedVel
+            )
         }
     }
 
@@ -857,26 +878,35 @@ private fun CalendarGridStage(
                 targetState = month,
                 transitionSpec = {
                     if (reduceMotion) {
-                        fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                        fadeIn(tween(0)).togetherWith(fadeOut(tween(0))) using null
                     } else {
-                        val sign = dir.coerceIn(-1, 1).let { if (it == 0) 1 else it }
-                        when (axis) {
+                        val sign = if (dir != 0) {
+                            dir.coerceIn(-1, 1)
+                        } else if (targetState > initialState) {
+                            1
+                        } else {
+                            -1
+                        }
+                        val transform = when (axis) {
                             MonthSlideAxis.HORIZONTAL -> {
-                                (slideInHorizontally(tween(225, easing = FastOutSlowInEasing)) { sign * it / 5 } +
-                                    fadeIn(tween(175, 25)))
+                                (slideInHorizontally(tween(210, easing = FastOutSlowInEasing)) { sign * it } +
+                                    fadeIn(tween(180, easing = FastOutSlowInEasing), initialAlpha = 0.88f))
                                     .togetherWith(
-                                        slideOutHorizontally(tween(155, easing = FastOutSlowInEasing)) { -sign * it / 5 } +
-                                            fadeOut(tween(120))
+                                        slideOutHorizontally(tween(210, easing = FastOutSlowInEasing)) { -sign * it } +
+                                            fadeOut(tween(210, easing = FastOutSlowInEasing), targetAlpha = 0.82f)
                                     )
                             }
                             MonthSlideAxis.VERTICAL -> {
-                                (slideInVertically(tween(225, easing = FastOutSlowInEasing)) { sign * it / 5 } +
-                                    fadeIn(tween(175, 25)))
+                                (slideInVertically(tween(210, easing = FastOutSlowInEasing)) { sign * it } +
+                                    fadeIn(tween(180, easing = FastOutSlowInEasing), initialAlpha = 0.88f))
                                     .togetherWith(
-                                        slideOutVertically(tween(155, easing = FastOutSlowInEasing)) { -sign * it / 5 } +
-                                            fadeOut(tween(120))
+                                        slideOutVertically(tween(210, easing = FastOutSlowInEasing)) { -sign * it } +
+                                            fadeOut(tween(210, easing = FastOutSlowInEasing), targetAlpha = 0.82f)
                                     )
                             }
+                        }
+                        transform using SizeTransform(clip = true) { _, _ ->
+                            tween(210, easing = FastOutSlowInEasing)
                         }
                     }
                 },
@@ -948,26 +978,29 @@ private fun CalendarGridStage(
                     map
                 }
 
+                val monthSettleState = settle.asState()
+                val sharedFanScale: (() -> Float)? = if (fanTargetScale < 0.999f) {
+                    remember(fanTargetScale, expandProgress) {
+                        {
+                            val p = expandProgress().coerceIn(0f, 1f)
+                            1f + (fanTargetScale - 1f) * p
+                        }
+                    }
+                } else {
+                    null
+                }
+
                 // 固定测量高度为 fullRowPx，拖动期间仅在 placement 阶段实时插值每行 y 坐标，0 次重组 0 次重测
                 Layout(
                     content = {
                         rows.forEachIndexed { rowIdx, week ->
-                            val rowModifier = if (foldToSelectedWeek && rowIdx != focusRowIndex) {
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(computedRowHeight)
-                                    .graphicsLayer {
-                                        compositingStrategy = CompositingStrategy.ModulateAlpha
-                                        val p = expandProgress().coerceIn(0f, 1f)
-                                        alpha = (1f - p * 1.45f).coerceIn(0f, 1f)
-                                    }
+                            val rowFanScale = if (foldToSelectedWeek && rowIdx != focusRowIndex) {
+                                null
                             } else {
-                                Modifier
-                                    .fillMaxWidth()
-                                    .height(computedRowHeight)
+                                sharedFanScale
                             }
                             Row(
-                                modifier = rowModifier,
+                                modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(cellGap)
                             ) {
                                 week.forEach { date ->
@@ -986,14 +1019,11 @@ private fun CalendarGridStage(
                                             dayCovers = dayCovers,
                                             cellWidth = fanUnit,
                                             compactBadge = compressed,
-                                            fanScale = {
-                                                val p = expandProgress().coerceIn(0f, 1f)
-                                                1f + (fanTargetScale - 1f) * p
-                                            },
+                                            fanScale = rowFanScale,
                                             session = session,
                                             cache = cache,
                                             actions = actions,
-                                            monthSettle = settle.asState(),
+                                            monthSettle = monthSettleState,
                                             liftState = if (openingDate == date) openLift else null,
                                             onClick = { onOpenDate(date) },
                                             onLongClick = { onFocusDay(date) },
@@ -1013,21 +1043,29 @@ private fun CalendarGridStage(
                     val fullTotalH = placeables.size * fullRowPx + (placeables.size - 1).coerceAtLeast(0) * fullGapPx
                     layout(constraints.maxWidth, fullTotalH) {
                         val p = expandProgress().coerceIn(0f, 1f)
+                        val rowFade = if (foldToSelectedWeek) (1f - p * 1.45f).coerceIn(0f, 1f) else 1f
                         val step0 = (fullRowPx + fullGapPx).toFloat()
                         val step1 = (compRowPx + compGapPx).toFloat()
                         val focusTargetTop = ((targetAvailPx - fullRowPx) / 2f).coerceAtLeast(0f)
                         placeables.forEachIndexed { idx, placeable ->
+                            val isFoldingAway = foldToSelectedWeek && idx != focusRowIndex
+                            if (isFoldingAway && rowFade <= 0.001f) return@forEachIndexed
                             val y0 = idx * step0
                             val y1 = if (foldToSelectedWeek) {
                                 focusTargetTop + (idx - focusRowIndex) * (compRowPx * 0.22f)
                             } else {
                                 idx * step1
                             }
-                            placeable.placeRelative(
-                                x = 0,
-                                y = (y0 + (y1 - y0) * p).roundToInt(),
-                                zIndex = if (foldToSelectedWeek && idx == focusRowIndex) 1f else 0f
-                            )
+                            val y = (y0 + (y1 - y0) * p).roundToInt()
+                            val z = if (foldToSelectedWeek && idx == focusRowIndex) 1f else 0f
+                            if (isFoldingAway && rowFade < 0.999f) {
+                                placeable.placeRelativeWithLayer(x = 0, y = y, zIndex = z) {
+                                    compositingStrategy = CompositingStrategy.ModulateAlpha
+                                    alpha = rowFade
+                                }
+                            } else {
+                                placeable.placeRelative(x = 0, y = y, zIndex = z)
+                            }
                         }
                     }
                 }
@@ -1100,11 +1138,17 @@ private fun CalendarTopBar(
                     targetState = month.year,
                     transitionSpec = {
                         if (reduceMotion) {
-                            fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                            fadeIn(tween(0)).togetherWith(fadeOut(tween(0))) using null
                         } else {
                             val sign = if (targetState > initialState) 1 else -1
-                            (slideInVertically(tween(210)) { sign * it } + fadeIn(tween(160)))
-                                .togetherWith(slideOutVertically(tween(150)) { -sign * it } + fadeOut(tween(110)))
+                            (slideInVertically(tween(200, easing = FastOutSlowInEasing)) { sign * it } +
+                                fadeIn(tween(180, easing = FastOutSlowInEasing), initialAlpha = 0.25f))
+                                .togetherWith(
+                                    slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { -sign * it } +
+                                        fadeOut(tween(160, easing = FastOutSlowInEasing))
+                                ) using SizeTransform(clip = true) { _, _ ->
+                                tween(200, easing = FastOutSlowInEasing)
+                            }
                         }
                     },
                     label = "year roller"
@@ -1125,25 +1169,29 @@ private fun CalendarTopBar(
                 ) {
                     AnimatedContent(
                         targetState = month,
+                        contentAlignment = Alignment.CenterStart,
                         transitionSpec = {
                             if (reduceMotion) {
-                                fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                                fadeIn(tween(0)).togetherWith(fadeOut(tween(0))) using null
                             } else {
-                                val sign = dir.coerceIn(-1, 1).let { if (it == 0) 1 else it }
-                                when (axis) {
-                                    MonthSlideAxis.VERTICAL -> {
-                                        (slideInVertically(tween(210, easing = FastOutSlowInEasing)) { sign * it / 2 } +
-                                            fadeIn(tween(160, 20)))
-                                            .togetherWith(
-                                                slideOutVertically(tween(145)) { -sign * it / 2 } + fadeOut(tween(110))
-                                            )
-                                    }
-                                    MonthSlideAxis.HORIZONTAL -> {
-                                        (slideInHorizontally(tween(210, easing = FastOutSlowInEasing)) { sign * it / 3 } +
-                                            fadeIn(tween(160, 20)))
-                                            .togetherWith(
-                                                slideOutHorizontally(tween(145)) { -sign * it / 3 } + fadeOut(tween(110))
-                                            )
+                                val sign = if (dir != 0) {
+                                    dir.coerceIn(-1, 1)
+                                } else if (targetState > initialState) {
+                                    1
+                                } else {
+                                    -1
+                                }
+                                val travelFactor = if (axis == MonthSlideAxis.VERTICAL) 1f else 0.9f
+                                (slideInVertically(tween(200, easing = FastOutSlowInEasing)) { (sign * it * travelFactor).toInt() } +
+                                    fadeIn(tween(180, easing = FastOutSlowInEasing), initialAlpha = 0.25f))
+                                    .togetherWith(
+                                        slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { (-sign * it * travelFactor).toInt() } +
+                                            fadeOut(tween(160, easing = FastOutSlowInEasing))
+                                    ) using SizeTransform(clip = true) { initialSize, targetSize ->
+                                    if (targetSize.width > initialSize.width) {
+                                        tween(80, easing = FastOutSlowInEasing)
+                                    } else {
+                                        tween(200, easing = FastOutSlowInEasing)
                                     }
                                 }
                             }
@@ -1344,7 +1392,7 @@ private fun CalendarDayCell(
     dayCovers: List<Shot>,
     cellWidth: Dp,
     compactBadge: Boolean,
-    fanScale: () -> Float,
+    fanScale: (() -> Float)?,
     session: Int,
     cache: RollMediaCache,
     actions: RollActions,
@@ -1359,14 +1407,14 @@ private fun CalendarDayCell(
         val base = "${date.year}年${date.monthValue}月${date.dayOfMonth}日，${shotCount}张照片"
         if (isToday) "今天，$base" else base
     }
-    val touch = remember { MutableInteractionSource() }
+    val touch = if (hasPhotos) remember { MutableInteractionSource() } else null
 
     val cellModifier = modifier
-        .clipToBounds()
         .semantics(mergeDescendants = true) { contentDescription = description }
         .then(
-            if (hasPhotos) {
+            if (hasPhotos && touch != null) {
                 Modifier
+                    .clipToBounds()
                     .pressFeedback(touch)
                     .combinedClickable(
                         interactionSource = touch,
@@ -1393,23 +1441,31 @@ private fun CalendarDayCell(
             compact = compactBadge
         )
 
-        Spacer(modifier = Modifier.height(if (compactBadge) 1.dp else 2.dp))
+        if (hasPhotos) {
+            Spacer(modifier = Modifier.height(if (compactBadge) 1.dp else 2.dp))
 
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .weight(1f)
-                .graphicsLayer {
-                    val s = fanScale().coerceIn(0.42f, 1f)
-                    if (s < 0.999f) {
-                        transformOrigin = TransformOrigin(0.5f, 0f)
-                        scaleX = s
-                        scaleY = s
+            val fanBoxModifier = if (fanScale != null) {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+                    .graphicsLayer {
+                        val s = fanScale().coerceIn(0.42f, 1f)
+                        if (s < 0.999f) {
+                            transformOrigin = TransformOrigin(0.5f, 0f)
+                            scaleX = s
+                            scaleY = s
+                        }
                     }
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            if (hasPhotos) {
+            } else {
+                Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            }
+
+            Box(
+                modifier = fanBoxModifier,
+                contentAlignment = Alignment.Center
+            ) {
                 DayPhotoFan(
                     covers = dayCovers,
                     cellWidth = cellWidth,
@@ -1518,29 +1574,30 @@ private fun DayPhotoFan(
                         rotationZ = pose.rotation * s + pose.liftRotation * lift
                         translationX = cw * (pose.offsetXFraction * s + pose.liftXFraction * lift)
                         translationY = cw * (pose.offsetYFraction * s + pose.liftYFraction * lift)
-                        val boost = if (isPrimary) 1f + 0.08f * lift else 1f + 0.03f * lift
-                        scaleX = boost
-                        scaleY = boost
+                        if (lift != 0f) {
+                            val boost = if (isPrimary) 1f + 0.08f * lift else 1f + 0.03f * lift
+                            scaleX = boost
+                            scaleY = boost
+                        }
+                        shape = StackCardShape
+                        clip = true
                     }
-                    .drawBehind {
-                        val radius = 5.5.dp.toPx()
-                        val shadowDy = (if (isPrimary) 1.4.dp else 0.8.dp).toPx()
-                        val shadowDx = (if (isPrimary) 0.35.dp else 0.15.dp).toPx()
-                        drawRoundRect(
-                            color = StackShadowTint,
-                            topLeft = Offset(shadowDx, shadowDy),
-                            size = size,
-                            cornerRadius = CornerRadius(radius, radius)
-                        )
+                    .drawWithContent {
+                        drawContent()
+                        val strokePx = 0.55.dp.toPx()
+                        val half = strokePx * 0.5f
+                        val radius = (5.5.dp.toPx() - half).coerceAtLeast(0f)
                         drawRoundRect(
                             color = StackBorderTint,
-                            topLeft = Offset.Zero,
-                            size = size,
+                            topLeft = Offset(half, half),
+                            size = Size(
+                                (size.width - strokePx).coerceAtLeast(0f),
+                                (size.height - strokePx).coerceAtLeast(0f)
+                            ),
                             cornerRadius = CornerRadius(radius, radius),
-                            style = Stroke(width = 0.55.dp.toPx())
+                            style = Stroke(width = strokePx)
                         )
                     }
-                    .clip(StackCardShape)
             ) {
                 Thumbnail(
                     shot = shot,
@@ -1628,21 +1685,59 @@ private fun BottomFilmstripPanel(
 
     // 单一可打断的连续双页滑动轨道（范围 [-pageStride, +pageStride]，仅在 graphicsLayer 读取）
     val swipeOffsetX = remember { Animatable(0f) }
-    var swipeAnimJob by remember { mutableStateOf<Job?>(null) }
-    var pendingCommitDelta by remember { mutableIntStateOf(0) }
+    val swipeAnimJobRef = remember { arrayOfNulls<Job>(1) }
+    val pendingCommitDeltaRef = remember { intArrayOf(0) }
+    val latestStripDate by rememberUpdatedState(stripDate)
+    var handoffFromDate by remember { mutableStateOf<LocalDate?>(null) }
+    var handoffShiftPx by remember { mutableFloatStateOf(0f) }
+    val handoffSnapZeroRef = remember { booleanArrayOf(false) }
+    val horizontalDraggingRef = remember { booleanArrayOf(false) }
+    val horizontalAnchorXRef = remember { floatArrayOf(0f) }
+    val placedProgressRef = remember { floatArrayOf(sheetProgress.value) }
     val panelWidthPx = remember { mutableFloatStateOf(0f) }
     val pageGapPx = with(density) { 12.dp.toPx() }
     val dragRangePx = with(density) { (expandedHeight - collapsedHeight).coerceAtLeast(1.dp).toPx() }
     val headerDragZonePx = with(density) { 66.dp.toPx() }
     val cardClipPath = remember { Path() }
+    val topRPx = with(density) { 22.dp.toPx() }
+    val bottomRPx = with(density) { 18.dp.toPx() }
+    val collapsedHeightPx = with(density) { collapsedHeight.toPx() }
+    val expandedHeightPx = with(density) { expandedHeight.toPx() }
+    val haloTopLeft = Offset(0f, with(density) { (-1.5).dp.toPx() })
+    val haloExtraHeightPx = with(density) { 2.dp.toPx() }
+    val glowInsetPx = topRPx
+    val glowYPx = with(density) { 0.7.dp.toPx() }
+    val glowStart = Offset(glowInsetPx, glowYPx)
+    val glowStrokeWidthPx = with(density) { 1.dp.toPx() }
+    val topCornerRadius = CornerRadius(topRPx, topRPx)
+    val bottomCornerRadius = CornerRadius(bottomRPx, bottomRPx)
+    val sheetBgBrush = remember(SheetTopTint, SheetBottomTint) {
+        Brush.verticalGradient(0f to SheetTopTint, 1f to SheetBottomTint)
+    }
+    val sheetGlowBrush = remember(SheetGlowTint) {
+        Brush.horizontalGradient(
+            0f to Color.Transparent,
+            0.18f to SheetGlowTint,
+            0.82f to SheetGlowTint,
+            1f to Color.Transparent
+        )
+    }
+    val sheetRimStroke = remember(density) { Stroke(width = with(density) { 0.6.dp.toPx() }) }
+    val clipBounds = remember(topRPx, bottomRPx) { FloatArray(2) { -1f } }
 
     fun pageStridePx(): Float =
         (panelWidthPx.floatValue.takeIf { it > 1f } ?: with(density) { 320.dp.toPx() }) + pageGapPx
 
     // 仅在真正横向拉出时按需组合那一侧相邻有片日，静止时只组合当前 1 页
+    fun effectiveSwipeOffsetX(): Float {
+        val from = handoffFromDate
+        val shift = if (from != null && from != latestStripDate) handoffShiftPx else 0f
+        return swipeOffsetX.value + shift
+    }
+
     val visibleAdjacentDir by remember {
         derivedStateOf {
-            val x = swipeOffsetX.value
+            val x = effectiveSwipeOffsetX()
             when {
                 x < -0.5f -> 1
                 x > 0.5f -> -1
@@ -1652,73 +1747,141 @@ private fun BottomFilmstripPanel(
     }
 
     // 中途打断正在提交的翻页动画时，按需立即无跳变提交并折算剩余偏移
-    fun commitPendingPageNow() {
-        val d = pendingCommitDelta
-        if (d != 0) {
-            pendingCommitDelta = 0
-            val stride = pageStridePx()
-            val rem = (swipeOffsetX.value + d * stride).coerceIn(-stride, stride)
-            latestOnStepDate(d)
-            scope.launch(start = CoroutineStart.UNDISPATCHED) { swipeOffsetX.snapTo(rem) }
+    fun dispatchDateStep(delta: Int, shiftPx: Float, snapZero: Boolean) {
+        val from = latestStripDate
+        if (from != null && handoffFromDate == from) return
+        if (from != null) {
+            handoffFromDate = from
+            handoffShiftPx = shiftPx
+            handoffSnapZeroRef[0] = snapZero
+        }
+        latestOnStepDate(delta)
+        if (from == null) {
+            swipeAnimJobRef[0] = scope.launch(start = CoroutineStart.UNDISPATCHED) { swipeOffsetX.snapTo(0f) }
         }
     }
 
-    fun animatePageCommit(delta: Int, initialVelX: Float = 0f, fromButton: Boolean = false) {
-        if (fromButton && pendingCommitDelta != 0) {
-            swipeAnimJob?.cancel()
-            commitPendingPageNow()
-        }
-        if (delta > 0 && !latestHasNext) return
-        if (delta < 0 && !latestHasPrev) return
-        swipeAnimJob?.cancel()
-        if (latestReduceMotion) {
-            pendingCommitDelta = 0
-            latestOnStepDate(delta)
-            scope.launch(start = CoroutineStart.UNDISPATCHED) { swipeOffsetX.snapTo(0f) }
-            return
-        }
-        val stride = pageStridePx()
-        val targetX = -delta * stride
-        pendingCommitDelta = delta
-        swipeAnimJob = scope.launch {
-            swipeOffsetX.animateTo(
-                targetValue = targetX,
-                animationSpec = spring(dampingRatio = 0.92f, stiffness = 460f),
-                initialVelocity = initialVelX.coerceIn(-2400f, 2400f)
-            )
-            if (pendingCommitDelta == delta) {
-                pendingCommitDelta = 0
-                latestOnStepDate(delta)
-                swipeOffsetX.snapTo(0f)
-            }
+    fun commitPendingPageNow() {
+        val d = pendingCommitDeltaRef[0]
+        if (d != 0) {
+            pendingCommitDeltaRef[0] = 0
+            dispatchDateStep(d, d * pageStridePx(), snapZero = false)
         }
     }
 
     fun animatePageRebound(initialVelX: Float = 0f) {
-        pendingCommitDelta = 0
-        swipeAnimJob?.cancel()
-        swipeAnimJob = scope.launch {
-            if (latestReduceMotion) {
+        pendingCommitDeltaRef[0] = 0
+        swipeAnimJobRef[0]?.cancel()
+        if (latestReduceMotion) {
+            swipeAnimJobRef[0] = scope.launch(start = CoroutineStart.UNDISPATCHED) {
                 swipeOffsetX.snapTo(0f)
+            }
+            return
+        }
+        swipeAnimJobRef[0] = scope.launch {
+            val dist = -swipeOffsetX.value
+            val maxToward = 23.2f * abs(dist)
+            val clampedVel = when {
+                dist > 0f -> initialVelX.coerceIn(-2000f, maxToward.coerceAtMost(2800f))
+                dist < 0f -> initialVelX.coerceIn((-maxToward).coerceAtLeast(-2800f), 2000f)
+                else -> 0f
+            }
+            swipeOffsetX.animateTo(
+                targetValue = 0f,
+                animationSpec = spring(
+                    dampingRatio = 1f,
+                    stiffness = 540f,
+                    visibilityThreshold = 1f
+                ),
+                initialVelocity = clampedVel
+            )
+        }
+    }
+
+    fun animatePageCommit(delta: Int, initialVelX: Float = 0f, fromButton: Boolean = false) {
+        if (handoffFromDate != null && handoffFromDate == latestStripDate) return
+        if (fromButton && pendingCommitDeltaRef[0] != 0) {
+            val pending = pendingCommitDeltaRef[0]
+            swipeAnimJobRef[0]?.cancel()
+            if (pending == -delta) {
+                animatePageRebound()
             } else {
-                swipeOffsetX.animateTo(
-                    targetValue = 0f,
-                    animationSpec = spring(dampingRatio = 0.86f, stiffness = 520f),
-                    initialVelocity = initialVelX.coerceIn(-1800f, 1800f)
-                )
+                commitPendingPageNow()
+            }
+            return
+        }
+        if (delta > 0 && !latestHasNext) return
+        if (delta < 0 && !latestHasPrev) return
+        swipeAnimJobRef[0]?.cancel()
+        if (latestReduceMotion) {
+            pendingCommitDeltaRef[0] = 0
+            dispatchDateStep(delta, -swipeOffsetX.value, snapZero = true)
+            return
+        }
+        val stride = pageStridePx()
+        val targetX = -delta * stride
+        pendingCommitDeltaRef[0] = delta
+        swipeAnimJobRef[0] = scope.launch {
+            val dist = targetX - swipeOffsetX.value
+            val maxToward = (if (fromButton) 20.9f else 22.3f) * abs(dist)
+            val clampedVel = if (fromButton) {
+                0f
+            } else when {
+                dist > 0f -> initialVelX.coerceIn(-2200f, maxToward.coerceAtMost(4200f))
+                dist < 0f -> initialVelX.coerceIn((-maxToward).coerceAtLeast(-4200f), 2200f)
+                else -> 0f
+            }
+            swipeOffsetX.animateTo(
+                targetValue = targetX,
+                animationSpec = spring(
+                    dampingRatio = 1f,
+                    stiffness = if (fromButton) 440f else 500f,
+                    visibilityThreshold = 1.5f
+                ),
+                initialVelocity = clampedVel
+            )
+            if (pendingCommitDeltaRef[0] == delta) {
+                pendingCommitDeltaRef[0] = 0
+                dispatchDateStep(delta, -swipeOffsetX.value, snapZero = true)
             }
         }
     }
 
-    // 外部切月/长按选日时清理残留横移，收起态归顶主列表
+    // 外部切月/长按选日时清理残留横移，翻页交接时在新日期到达瞬间原子归位避免闪回
     LaunchedEffect(stripDate) {
-        if (pendingCommitDelta == 0 && abs(swipeOffsetX.value) > 0.5f && swipeAnimJob?.isActive != true) {
-            swipeOffsetX.snapTo(0f)
+        val from = handoffFromDate
+        if (from != null && from != stripDate) {
+            val shift = handoffShiftPx
+            val snapZero = handoffSnapZeroRef[0]
+            val stride = pageStridePx()
+            val target = if (snapZero && !horizontalDraggingRef[0]) {
+                0f
+            } else {
+                (swipeOffsetX.value + shift).coerceIn(-stride, stride)
+            }
+            if (horizontalDraggingRef[0]) horizontalAnchorXRef[0] += shift
+            swipeOffsetX.snapTo(target)
+            handoffFromDate = null
+            handoffShiftPx = 0f
+            handoffSnapZeroRef[0] = false
+            if (!horizontalDraggingRef[0] && abs(target) > 0.5f) animatePageRebound()
+        } else if (from == null && !horizontalDraggingRef[0]) {
+            pendingCommitDeltaRef[0] = 0
+            swipeAnimJobRef[0]?.cancel()
+            if (abs(swipeOffsetX.value) > 0.5f) swipeOffsetX.snapTo(0f)
         }
     }
-    LaunchedEffect(expanded) {
-        if (!expanded && !landscapePane) {
+    val gridStatesByDay = remember(layout) { mutableMapOf<LocalDate, LazyGridState>() }
+    val sheetCollapsed by remember { derivedStateOf { sheetProgress.value <= 0.01f } }
+    LaunchedEffect(sheetCollapsed, landscapePane) {
+        if (sheetCollapsed && !landscapePane) {
             val g = activeGridStateHolder[0]
+            if (gridStatesByDay.size > 1) {
+                val it = gridStatesByDay.entries.iterator()
+                while (it.hasNext()) {
+                    if (it.next().value !== g) it.remove()
+                }
+            }
             if (g != null && (g.firstVisibleItemIndex != 0 || g.firstVisibleItemScrollOffset != 0)) {
                 g.scrollToItem(0)
             }
@@ -1810,13 +1973,10 @@ private fun BottomFilmstripPanel(
             val startLocalX = down.position.x
             val startLocalY = down.position.y
             val startProgress = sheetProgress.value
-            val startScreenY = startLocalY + (1f - startProgress) * dragRangePx
+            val startScreenY = startLocalY + (1f - placedProgressRef[0]) * dragRangePx
             val startInHeader = startLocalY <= headerDragZonePx
             val canClaimVertical = !landscapePane && (startProgress < 0.95f || startInHeader)
             var lockedAxis: MonthSlideAxis? = null
-            var totalDx = 0f
-            var totalScreenDy = 0f
-            var horizontalAnchorX = 0f
             var horizontalAnchorLocalX = startLocalX
             var verticalAnchorP = startProgress
             var verticalAnchorScreenY = startScreenY
@@ -1836,9 +1996,9 @@ private fun BottomFilmstripPanel(
                     }
 
                     val curP = sheetProgress.value
-                    val screenY = change.position.y + (1f - curP) * dragRangePx
-                    totalDx = change.position.x - startLocalX
-                    totalScreenDy = screenY - startScreenY
+                    val screenY = change.position.y + (1f - placedProgressRef[0]) * dragRangePx
+                    val totalDx = change.position.x - startLocalX
+                    val totalScreenDy = screenY - startScreenY
                     velocityTracker.addPosition(change.uptimeMillis, Offset(change.position.x, screenY))
 
                     if (lockedAxis == null) {
@@ -1846,24 +2006,32 @@ private fun BottomFilmstripPanel(
                         val absY = abs(totalScreenDy)
                         if (absX > slop && absX > absY * 1.15f) {
                             lockedAxis = MonthSlideAxis.HORIZONTAL
-                            swipeAnimJob?.cancel()
+                            horizontalDraggingRef[0] = true
+                            swipeAnimJobRef[0]?.cancel()
                             val stride = pageStridePx()
-                            if (pendingCommitDelta != 0 && abs(swipeOffsetX.value) >= stride * 0.45f) {
+                            val pending = pendingCommitDeltaRef[0]
+                            val sameDir = (pending > 0 && totalDx < 0f) || (pending < 0 && totalDx > 0f)
+                            if (pending != 0 && ((sameDir && abs(swipeOffsetX.value) >= stride * 0.45f) ||
+                                    abs(swipeOffsetX.value) >= stride * 0.88f)
+                            ) {
                                 commitPendingPageNow()
                             } else {
-                                pendingCommitDelta = 0
+                                pendingCommitDeltaRef[0] = 0
                             }
-                            horizontalAnchorX = swipeOffsetX.value
+                            if (handoffFromDate != null && handoffFromDate == latestStripDate) {
+                                handoffSnapZeroRef[0] = false
+                            }
+                            horizontalAnchorXRef[0] = swipeOffsetX.value
                             horizontalAnchorLocalX = change.position.x
-                        } else if (canClaimVertical && absY > slop && absY > absX * 1.15f) {
+                        } else if (absY > slop && absY > absX * 1.15f) {
                             val pullingDownAtBottom = curP <= 0.01f && totalScreenDy > 0f
                             val pushingUpAtTop = curP >= 0.99f && totalScreenDy < 0f
-                            if (!pullingDownAtBottom && !pushingUpAtTop) {
+                            if (canClaimVertical && !pullingDownAtBottom && !pushingUpAtTop) {
                                 lockedAxis = MonthSlideAxis.VERTICAL
                                 latestOnCancelSheetAnim()
                                 // 半途打断吸附动画时，以锁定瞬间的实际位置作为基准，避免 1 帧位置跳变
                                 verticalAnchorP = sheetProgress.value
-                                verticalAnchorScreenY = change.position.y + (1f - verticalAnchorP) * dragRangePx
+                                verticalAnchorScreenY = screenY
                             } else {
                                 break
                             }
@@ -1874,29 +2042,40 @@ private fun BottomFilmstripPanel(
                         MonthSlideAxis.HORIZONTAL -> {
                             change.consume()
                             val stride = pageStridePx()
-                            val rawX = horizontalAnchorX + (change.position.x - horizontalAnchorLocalX)
-                            val blockedEdge = (rawX < 0f && !latestHasNext) || (rawX > 0f && !latestHasPrev)
+                            val rawX = horizontalAnchorXRef[0] + (change.position.x - horizontalAnchorLocalX)
+                            val awaitingHandoff = handoffFromDate != null && handoffFromDate == latestStripDate
+                            val blockedEdge = !awaitingHandoff && ((rawX < 0f && !latestHasNext) || (rawX > 0f && !latestHasPrev))
                             val nextX = if (blockedEdge) {
                                 val sign = if (rawX < 0f) -1f else 1f
                                 val mag = abs(rawX)
                                 sign * (mag / (1f + mag / (stride * 0.24f))) * 0.26f
                             } else {
-                                rawX.coerceIn(-stride, stride)
+                                if (awaitingHandoff) {
+                                    val shift = handoffShiftPx
+                                    rawX.coerceIn(-stride - shift, stride - shift)
+                                } else {
+                                    rawX.coerceIn(-stride, stride)
+                                }
                             }
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) { swipeOffsetX.snapTo(nextX) }
+                            if (abs(nextX - swipeOffsetX.value) > 0.05f) {
+                                swipeAnimJobRef[0] = scope.launch(start = CoroutineStart.UNDISPATCHED) { swipeOffsetX.snapTo(nextX) }
+                            }
                         }
                         MonthSlideAxis.VERTICAL -> {
                             change.consume()
                             val nextP = (verticalAnchorP - (screenY - verticalAnchorScreenY) / dragRangePx).coerceIn(0f, 1f)
-                            scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetProgress.snapTo(nextP) }
+                            if (abs(nextP - sheetProgress.value) > 0.0005f) {
+                                scope.launch(start = CoroutineStart.UNDISPATCHED) { sheetProgress.snapTo(nextP) }
+                            }
                         }
                         null -> Unit
                     }
                 }
             } finally {
+                horizontalDraggingRef[0] = false
                 val vel = velocityTracker.calculateVelocity()
                 when (lockedAxis) {
-                    MonthSlideAxis.HORIZONTAL -> {
+                    MonthSlideAxis.HORIZONTAL -> if (handoffFromDate == null || handoffFromDate != latestStripDate) {
                         val stride = pageStridePx()
                         val curX = swipeOffsetX.value
                         val commitDist = stride * 0.24f
@@ -1932,62 +2111,54 @@ private fun BottomFilmstripPanel(
 
     Box(
         modifier = modifier
+            .onSizeChanged { panelWidthPx.floatValue = it.width.toFloat() }
             .drawWithContent {
-                panelWidthPx.floatValue = size.width
-                val topR = 22.dp.toPx()
-                val bottomR = 18.dp.toPx()
                 val visibleH = if (landscapePane || !hasContent) {
                     size.height
                 } else {
-                    val cPx = collapsedHeight.toPx()
-                    val ePx = expandedHeight.toPx()
-                    (cPx + (ePx - cPx) * sheetProgress.value.coerceIn(0f, 1f)).coerceIn(1f, size.height)
+                    (collapsedHeightPx + (expandedHeightPx - collapsedHeightPx) * sheetProgress.value.coerceIn(0f, 1f))
+                        .coerceIn(1f, size.height)
                 }
 
                 // 按当前实时可见高度绘制柔和外晕与暖纸磨砂底，底部圆角随拖动实时收合完整显示
                 drawRoundRect(
                     color = SheetSoftHalo,
-                    topLeft = Offset(0f, (-1.5).dp.toPx()),
-                    size = Size(size.width, visibleH + 2.dp.toPx()),
-                    cornerRadius = CornerRadius(topR, topR)
+                    topLeft = haloTopLeft,
+                    size = Size(size.width, visibleH + haloExtraHeightPx),
+                    cornerRadius = topCornerRadius
                 )
-                cardClipPath.rewind()
-                cardClipPath.addRoundRect(
-                    RoundRect(
-                        rect = Rect(0f, 0f, size.width, visibleH),
-                        topLeft = CornerRadius(topR, topR),
-                        topRight = CornerRadius(topR, topR),
-                        bottomRight = CornerRadius(bottomR, bottomR),
-                        bottomLeft = CornerRadius(bottomR, bottomR)
+                if (clipBounds[0] != size.width || clipBounds[1] != visibleH) {
+                    clipBounds[0] = size.width
+                    clipBounds[1] = visibleH
+                    cardClipPath.rewind()
+                    cardClipPath.addRoundRect(
+                        RoundRect(
+                            0f,
+                            0f,
+                            size.width,
+                            visibleH,
+                            topCornerRadius,
+                            topCornerRadius,
+                            bottomCornerRadius,
+                            bottomCornerRadius
+                        )
                     )
+                }
+                drawPath(path = cardClipPath, brush = sheetBgBrush)
+                drawLine(
+                    brush = sheetGlowBrush,
+                    start = glowStart,
+                    end = Offset(size.width - glowInsetPx, glowYPx),
+                    strokeWidth = glowStrokeWidthPx,
+                    cap = StrokeCap.Round
                 )
-                clipPath(cardClipPath) {
-                    drawRect(
-                        brush = Brush.verticalGradient(
-                            0f to SheetTopTint,
-                            1f to SheetBottomTint,
-                            endY = visibleH
-                        ),
-                        size = Size(size.width, visibleH)
-                    )
-                    drawLine(
-                        brush = Brush.horizontalGradient(
-                            0f to Color.Transparent,
-                            0.18f to SheetGlowTint,
-                            0.82f to SheetGlowTint,
-                            1f to Color.Transparent
-                        ),
-                        start = Offset(topR * 0.7f, 0.7.dp.toPx()),
-                        end = Offset(size.width - topR * 0.7f, 0.7.dp.toPx()),
-                        strokeWidth = 1.dp.toPx(),
-                        cap = StrokeCap.Round
-                    )
+                clipRect(0f, 0f, size.width, visibleH) {
                     this@drawWithContent.drawContent()
                 }
                 drawPath(
                     path = cardClipPath,
                     color = SheetRimTint,
-                    style = Stroke(width = 0.6.dp.toPx())
+                    style = sheetRimStroke
                 )
             }
             .nestedScroll(nestedCollapse)
@@ -2021,10 +2192,32 @@ private fun BottomFilmstripPanel(
                     ) {
                         Box(
                             modifier = Modifier
-                                .width(34.dp)
-                                .height(3.6.dp)
-                                .clip(CircleShape)
-                                .background(RollPalette.InkMuted.copy(alpha = 0.28f))
+                                .fillMaxSize()
+                                .drawWithContent {
+                                    val p = sheetProgress.value.coerceIn(0f, 1f)
+                                    val stride = pageStridePx().coerceAtLeast(1f)
+                                    val swipeFrac = if (latestReduceMotion) 0f else (swipeOffsetX.value / stride).coerceIn(-1f, 1f)
+                                    val swipeMag = abs(swipeFrac)
+                                    val barW = (32f + 14f * p - 4f * swipeMag).dp.toPx()
+                                    val barH = (3.6f - 0.5f * p).dp.toPx()
+                                    val cx = size.width * 0.5f + swipeFrac * 6.dp.toPx()
+                                    val cy = size.height * 0.5f
+                                    val tintT = (p + swipeMag * 0.55f).coerceIn(0f, 1f)
+                                    val rest = RollPalette.InkMuted
+                                    val barColor = Color(
+                                        red = rest.red + (HandleAccentTint.red - rest.red) * tintT,
+                                        green = rest.green + (HandleAccentTint.green - rest.green) * tintT,
+                                        blue = rest.blue + (HandleAccentTint.blue - rest.blue) * tintT,
+                                        alpha = 0.28f + (0.76f - 0.28f) * tintT
+                                    )
+                                    val radius = barH * 0.5f
+                                    drawRoundRect(
+                                        color = barColor,
+                                        topLeft = Offset(cx - barW * 0.5f, cy - barH * 0.5f),
+                                        size = Size(barW, barH),
+                                        cornerRadius = CornerRadius(radius, radius)
+                                    )
+                                }
                         )
                     }
                 }
@@ -2040,17 +2233,31 @@ private fun BottomFilmstripPanel(
                 ) {
                     AnimatedContent(
                         targetState = stripDate to stripShots.size,
+                        contentAlignment = Alignment.CenterStart,
                         contentKey = { it.first },
                         transitionSpec = {
                             if (reduceMotion) {
-                                fadeIn(tween(0)).togetherWith(fadeOut(tween(0)))
+                                fadeIn(tween(0)).togetherWith(fadeOut(tween(0))) using null
                             } else {
-                                val sign = stripDir.coerceIn(-1, 1).let { if (it == 0) 1 else it }
-                                (slideInHorizontally(tween(165, easing = FastOutSlowInEasing)) { sign * it / 4 } +
-                                    fadeIn(tween(125)))
+                                val sign = if (stripDir != 0) {
+                                    stripDir.coerceIn(-1, 1)
+                                } else if (targetState.first > initialState.first) {
+                                    1
+                                } else {
+                                    -1
+                                }
+                                (slideInVertically(tween(200, easing = FastOutSlowInEasing)) { sign * it } +
+                                    fadeIn(tween(180, easing = FastOutSlowInEasing), initialAlpha = 0.25f))
                                     .togetherWith(
-                                        slideOutHorizontally(tween(110)) { -sign * it / 4 } + fadeOut(tween(90))
-                                    )
+                                        slideOutVertically(tween(200, easing = FastOutSlowInEasing)) { -sign * it } +
+                                            fadeOut(tween(160, easing = FastOutSlowInEasing))
+                                    ) using SizeTransform(clip = true) { initialSize, targetSize ->
+                                    if (targetSize.width > initialSize.width) {
+                                        tween(80, easing = FastOutSlowInEasing)
+                                    } else {
+                                        tween(200, easing = FastOutSlowInEasing)
+                                    }
+                                }
                             }
                         },
                         label = "strip date title"
@@ -2126,21 +2333,29 @@ private fun BottomFilmstripPanel(
 
                 // 连续双页滑动轨道：收起态按第一排精确底边裁切（不漏第二排且保留卡片底部 10dp 圆角底距），
                 // 上拉时随 sheetProgress 1:1 展开揭露后续行；横向滑动时按需组合相邻有片日两页同步移动。
+                val collapsedClipHPx = with(density) { (2.dp + firstRowHeight + 1.dp).toPx() }
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxWidth()
-                        .clipToBounds()
                         .drawWithContent {
                             if (landscapePane) {
-                                this@drawWithContent.drawContent()
+                                clipRect {
+                                    this@drawWithContent.drawContent()
+                                }
                             } else {
                                 val p = sheetProgress.value.coerceIn(0f, 1f)
-                                val collapsedClipH = (2.dp + firstRowHeight + 1.dp).toPx()
-                                val clipH = (collapsedClipH + (size.height - collapsedClipH) * p)
-                                    .coerceIn(1f, size.height)
-                                clipRect(0f, 0f, size.width, clipH) {
-                                    this@drawWithContent.drawContent()
+                                placedProgressRef[0] = p
+                                if (p >= 0.999f) {
+                                    clipRect {
+                                        this@drawWithContent.drawContent()
+                                    }
+                                } else {
+                                    val clipH = (collapsedClipHPx + (size.height - collapsedClipHPx) * p)
+                                        .coerceIn(1f, size.height)
+                                    clipRect(0f, 0f, size.width, clipH) {
+                                        this@drawWithContent.drawContent()
+                                    }
                                 }
                             }
                         }
@@ -2155,6 +2370,18 @@ private fun BottomFilmstripPanel(
                     }
                     pages.forEach { (pageDay, pageShots, slotOffset) ->
                         key(pageDay) {
+                            val pageGridState = remember(pageDay, gridStatesByDay) {
+                                gridStatesByDay.remove(pageDay)?.also { gridStatesByDay[pageDay] = it }
+                                    ?: LazyGridState().also { created ->
+                                        gridStatesByDay[pageDay] = created
+                                        if (gridStatesByDay.size > 6) {
+                                            val oldest = gridStatesByDay.keys.firstOrNull {
+                                                it != stripDate && it != pageDay
+                                            }
+                                            if (oldest != null) gridStatesByDay.remove(oldest)
+                                        }
+                                    }
+                            }
                             FilmstripDayGridPage(
                                 day = pageDay,
                                 dayShots = pageShots,
@@ -2169,10 +2396,13 @@ private fun BottomFilmstripPanel(
                                 actions = actions,
                                 onOpenDay = onOpenDay,
                                 onPrimaryGridState = { gs -> activeGridStateHolder[0] = gs },
+                                pageGridState = pageGridState,
                                 modifier = Modifier
                                     .fillMaxSize()
                                     .graphicsLayer {
-                                        translationX = swipeOffsetX.value + slotOffset * pageStridePx()
+                                        val tx = effectiveSwipeOffsetX()
+                                        clip = true
+                                        translationX = if (slotOffset == 0) tx else tx + slotOffset * pageStridePx()
                                     }
                             )
                         }
@@ -2242,9 +2472,9 @@ private fun FilmstripDayGridPage(
     actions: RollActions,
     onOpenDay: (LocalDate) -> Unit,
     onPrimaryGridState: (LazyGridState) -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    pageGridState: LazyGridState = rememberLazyGridState()
 ) {
-    val pageGridState = rememberLazyGridState()
     if (isPrimary) {
         SideEffect { onPrimaryGridState(pageGridState) }
     }
@@ -2319,6 +2549,14 @@ private fun FilmstripDayGridPage(
         } else {
             val columns = if (narrow) 4 else 5
             val overflowCount = (dayShots.size - columns).coerceAtLeast(0)
+            val collapsedSheet by remember(sheetProgress) {
+                derivedStateOf { sheetProgress.value <= 0.001f }
+            }
+            val visibleCount = if (!landscapePane && !isPrimary && collapsedSheet) {
+                dayShots.size.coerceAtMost(columns)
+            } else {
+                dayShots.size
+            }
             LazyVerticalGrid(
                 columns = GridCells.Fixed(columns),
                 state = pageGridState,
@@ -2329,7 +2567,7 @@ private fun FilmstripDayGridPage(
                 modifier = Modifier.fillMaxSize()
             ) {
                 items(
-                    count = dayShots.size,
+                    count = visibleCount,
                     key = { idx -> dayShots[idx].id },
                     contentType = { "shot" }
                 ) { idx ->
@@ -2373,8 +2611,9 @@ private fun CollapsedOverflowBadge(
             .graphicsLayer {
                 compositingStrategy = CompositingStrategy.ModulateAlpha
                 alpha = (1f - expandProgress() * 4f).coerceIn(0f, 1f)
+                shape = StripCardShape
+                clip = true
             }
-            .clip(StripCardShape)
             .background(Color(0x781A1A18)),
         contentAlignment = Alignment.Center
     ) {
@@ -2399,11 +2638,30 @@ private fun FilmstripTile(
     dense: Boolean = true
 ) {
     val tileTouch = remember { MutableInteractionSource() }
+    val density = LocalDensity.current
+    val borderStrokePx = with(density) { 0.6.dp.toPx() }
+    val borderHalfPx = borderStrokePx * 0.5f
+    val borderTopLeft = Offset(borderHalfPx, borderHalfPx)
+    val borderRadiusPx = (with(density) { 8.dp.toPx() } - borderHalfPx).coerceAtLeast(0f)
+    val borderCornerRadius = CornerRadius(borderRadiusPx, borderRadiusPx)
+    val borderStroke = remember(borderStrokePx) { Stroke(width = borderStrokePx) }
     Box(
         modifier = modifier
             .pressFeedback(tileTouch)
+            .drawWithContent {
+                drawContent()
+                drawRoundRect(
+                    color = RollPalette.Border,
+                    topLeft = borderTopLeft,
+                    size = Size(
+                        (size.width - borderStrokePx).coerceAtLeast(0f),
+                        (size.height - borderStrokePx).coerceAtLeast(0f)
+                    ),
+                    cornerRadius = borderCornerRadius,
+                    style = borderStroke
+                )
+            }
             .clip(StripCardShape)
-            .border(0.6.dp, RollPalette.Border, StripCardShape)
             .clickable(
                 interactionSource = tileTouch,
                 indication = null,
@@ -2503,10 +2761,31 @@ private fun resolveDayCovers(
     covers: Map<LocalDate, List<Shot>>,
     dayShots: List<Shot>
 ): List<Shot> {
+    if (dayShots.isEmpty()) return emptyList()
     val curated = covers[date]
-    if (!curated.isNullOrEmpty()) return curated
-    val fallback = dayShots.firstOrNull { it.jpeg != null } ?: dayShots.firstOrNull()
-    return if (fallback != null) listOf(fallback) else emptyList()
+    if (!curated.isNullOrEmpty()) {
+        val matched = ArrayList<Shot>(minOf(curated.size, 3))
+        if (curated.size <= 8 || dayShots.size <= 32) {
+            for (candidate in curated) {
+                if (matched.any { it.id == candidate.id }) continue
+                val hit = dayShots.firstOrNull { it.id == candidate.id } ?: continue
+                matched.add(hit)
+                if (matched.size == 3) break
+            }
+        } else {
+            val byId = HashMap<Long, Shot>(dayShots.size)
+            for (shot in dayShots) byId[shot.id] = shot
+            for (candidate in curated) {
+                if (matched.any { it.id == candidate.id }) continue
+                val hit = byId[candidate.id] ?: continue
+                matched.add(hit)
+                if (matched.size == 3) break
+            }
+        }
+        if (matched.isNotEmpty()) return matched
+    }
+    val fallback = dayShots.firstOrNull { it.jpeg != null } ?: dayShots.first()
+    return listOf(fallback)
 }
 
 private fun buildMonthCells(month: YearMonth): List<LocalDate?> {

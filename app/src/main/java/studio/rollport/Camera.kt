@@ -10,6 +10,9 @@ internal interface Camera : Closeable {
     val model: String
     val identity: String
     fun handles(): IntArray
+    /** Change notifications are hints. Only a fresh listing can authorize a new handle. */
+    val mediaRevision: Long get() = 0L
+    fun liveHandles(): IntArray = handles()
     fun info(handle: Int): Photo?
     fun thumbnail(handle: Int, dense: Boolean = false): ByteArray?
     /** A cache hit can only be improved if this transport offers a separate high-resolution preview. */
